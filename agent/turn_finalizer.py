@@ -438,6 +438,21 @@ def _append_file_mutation_footer(agent, final_response, logger):
     return final_response
 
 
+def render_exit_explanation(agent, turn_exit_reason) -> str:
+    """The turn-completion explainer text for ``turn_exit_reason`` from the agent's turn state."""
+    from agent.agent_init_session import agent_interface
+    from agent.turn_tool_tally import unsaved_after_run
+    from persistence_assembly import store_location
+    store = agent_interface(agent)
+    return agent._format_turn_completion_explanation(
+        turn_exit_reason, getattr(agent, "_last_persistence_error_cause", None),
+        db_path=(store_location(store.scope) if store is not None
+                 else getattr(getattr(agent, "_session_db", None), "db_path", None)),
+        model=str(getattr(agent, "model", "") or ""),
+        tools_may_have_run=unsaved_after_run(agent),
+    )
+
+
 def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger):
     """Turn-completion explainer: on abnormal exits, surface one explanation from
     ``_turn_exit_reason``. Only acts when no usable reply exists (empty, "(empty)",
@@ -458,15 +473,7 @@ def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_v
             and _stripped[-1:] not in _SENTENCE_END
         )
         if _is_empty_terminal or _is_partial_fragment or str(_turn_exit_reason) == "partial_stream_recovery":
-            from agent.agent_init_session import agent_interface
-            from persistence_assembly import store_location
-            _store = agent_interface(agent)
-            _explanation = agent._format_turn_completion_explanation(
-                _turn_exit_reason, getattr(agent, "_last_persistence_error_cause", None),
-                db_path=(store_location(_store.scope) if _store is not None
-                         else getattr(getattr(agent, "_session_db", None), "db_path", None)),
-                model=str(getattr(agent, "model", "") or ""),
-            )
+            _explanation = render_exit_explanation(agent, _turn_exit_reason)
             if _explanation:
                 # Replace the bare sentinel; keep a partial fragment and append why.
                 final_response = _explanation if _is_empty_terminal else _stripped + "\n\n" + _explanation
@@ -906,11 +913,14 @@ def finalize_turn(
     # surfaces status="error" (desktop can toast) instead of a quiet complete frame, plus
     # the machine-readable cause 'session_persistence_failed:<locked|compression|...>'.
     if failed and str(_turn_exit_reason) == "session_persistence_failed":
+        from agent.turn_tool_tally import unsaved_after_run
         from hermes_constants import profile_cli_selector
 
         # Never rebind final_response here: the memory sync and the background-review gate
-        # below must still see an empty response on a persistence-failed turn.
+        # below must still see an empty response on a persistence-failed turn. With explanations
+        # off the reply is empty, and once a tool may have run the generic resend advice could repeat it.
         result["error"] = final_response or (
+            render_exit_explanation(agent, _turn_exit_reason) if unsaved_after_run(agent) else
             "session storage could not be written — check the state database "
             f"health (`hermes {profile_cli_selector()}doctor`), then send your message again"
         )
