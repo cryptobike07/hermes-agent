@@ -603,6 +603,62 @@ def test_a_refused_manual_continue_hands_the_promise_back_and_it_reports_once(tm
     assert dispatched == [] and len(events) == 1, events
 
 
+@pytest.mark.parametrize("stop", [False, True])
+def test_refused_manual_dispatch_keeps_the_original_report_unless_stopped(tmp_path, stop):
+    from agent.subagents.auto_resume import tick
+    from agent.subagents.spawn import delegate_task
+    _enable()
+    parent, dispatched = _parent(), []
+    sid, unit = _silent_stop(tmp_path, parent)
+
+    def refuse(*_records):
+        if stop:
+            _stop_claimed(parent, sid)
+        raise OSError("registration failed")
+
+    model = _ScriptedModel()
+    with patch("run_agent.AIAgent", side_effect=model), \
+            patch("agent.subagents.background._persist_dispatch", side_effect=refuse):
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="finish the parser",
+                                       background=True, parent_agent=parent))
+    assert out.get("reason") == "admission_failed" and not model.turns, out
+    assert _db_rows(parent)[sid][0] == ("stopped" if stop else "resumable")
+    _turn_off()
+    for _ in range(2):
+        tick(_scheduler(parent, dispatched), capacity=3)
+    assert not dispatched
+    assert [event["delegation_id"] for event in _events(unit)] == ([] if stop else [f"{unit}:auto:{sid}"])
+
+
+def test_a_refused_manual_dispatch_whose_hand_back_was_busy_still_reports_once(tmp_path):
+    import agent.subagents.resumable as dr
+    from agent.subagents.auto_resume import tick
+    from agent.subagents.spawn import delegate_task
+    _enable()
+    parent, dispatched = _parent(), []
+    sid, unit = _silent_stop(tmp_path, parent)
+    real, busy = dr._write, []
+
+    def write(path, fn):  # the refused claim's first hand-back hits the busy timeout
+        if fn.__qualname__.startswith("_hand_back_pending.") and not busy:
+            busy.append(sid)
+            return None
+        return real(path, fn)
+
+    model = _ScriptedModel()
+    with patch.object(dr, "_write", write), patch("run_agent.AIAgent", side_effect=model), \
+            patch("agent.subagents.background._persist_dispatch", side_effect=OSError("registration failed")):
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="finish the parser",
+                                       background=True, parent_agent=parent))
+    assert out.get("reason") == "admission_failed" and not model.turns and busy, out
+    assert _db_rows(parent)[sid][0] == "claimed"  # the retry queue owns the claim until a tick hands it back
+    _turn_off()
+    for _ in range(2):
+        tick(_scheduler(parent, dispatched), capacity=3)
+    assert not dispatched
+    assert [event["delegation_id"] for event in _events(unit)] == [f"{unit}:auto:{sid}"]
+
+
 @pytest.mark.parametrize("cancel", [_slash_stop, _stop_claimed], ids=["slash-stop", "action-stop"])
 def test_a_stop_during_the_parents_own_continue_claim_is_never_lost(tmp_path, cancel):
     dispatched, (state, _pinned, rec), events = _manual_claim_then(tmp_path, cancel)
