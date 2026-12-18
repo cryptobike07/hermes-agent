@@ -22,8 +22,10 @@ import pytest_asyncio
 
 from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner
+from gateway.session_authorities import active_authority
 from persistence_assembly import close_stores_under, store_location
 from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
 from tests.waiting import async_wait_until
 
@@ -419,6 +421,40 @@ async def test_a_served_profiles_bot_chat_takes_every_dm_with_no_client_attached
     frozen = ('beta-model', str(gateway.tmp_path))
     assert [(turn.profile, turn.chat, turn.text, turn.policy) for turn in gateway.turns] == [
         ('beta', chat, f'DM {count}', frozen) for count in (1, 2, 3, 4)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retry_first', [True, False])
+async def test_closed_process_batch_replays_only_the_new_result(gateway, retry_first):
+    owner = gateway.secondary
+    sid = gateway.create(owner, gateway.connect(owner), 'served', 'cli').session_id
+    retry, fresh = [gateway.process_event(owner, sid, 'completion', process=name, exit_code=7, output=f'RESULT_{name}')
+                    for name in ('proc_alpha', 'proc_bravo')]
+    target = retry['parent_session_id']
+    assert owner.persistence.bindings.end_idle(epoch=owner.epoch, session_id=sid, target_id=target, reason='cli_close')
+    assert await gateway.runner._deliver_completion_notification('[finished] RESULT_proc_alpha', retry) is True
+    await gateway.settled(owner, sid, 1)
+
+    await gateway.stop()
+    await gateway.start()
+    runner, owner = gateway.runner, gateway.secondary
+    assert sid not in owner.sessions
+    assert active_authority(runner) is gateway.primary
+    events = (retry, fresh) if retry_first else (fresh, retry)
+    key = (retry['session_key'], target)
+    waiters = [asyncio.get_running_loop().create_future() for _ in events]
+    runner._completion_notification_batches[key] = [
+        (f"[finished] {event['output']}", event, waiter) for event, waiter in zip(events, waiters)]
+    await runner._flush_process_completion_batch(key)
+    assert [waiter.result() for waiter in waiters] == [True, True]
+    assert active_authority(runner) is gateway.primary
+    assert len(gateway.rows(owner, sid)) == 2
+    await gateway.settled(owner, sid, 2)
+    notes = ''.join(str(row.get('content')) for row in transcript_rows(owner.persistence, target))
+    assert notes.count(retry['output']) == notes.count(fresh['output']) == 1
+    assert owner.persistence.sessions.get(target).end_reason == 'cli_close'
+    assert not gateway.rows(gateway.primary, gateway.launch.session_id)
+    assert not gateway.turns
 
 
 @pytest.mark.asyncio
