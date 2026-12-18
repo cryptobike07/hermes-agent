@@ -15,7 +15,7 @@ from functools import partial
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
-from agent.subagents.background import ADMISSION_ERROR, ADMISSION_FAILED, _new_delegation_id, record_unit_child
+from agent.subagents.background import ADMISSION_FAILED, _new_delegation_id, record_unit_child
 from agent.subagents.child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
 from agent.subagents.config import _get_max_async_children
 from agent.subagents.progress import (
@@ -528,10 +528,11 @@ def _dispatch_background(batch: _Batch) -> str:
             continue
         _restore_parent_cancellation(unit)
         if dispatch.get("reason") == ADMISSION_FAILED:
-            _refuse_unlaunched(batch, units[k:], completed=not dispatched)
+            error = dispatch["error"]
+            _refuse_unlaunched(batch, units[k:], error, completed=not dispatched)
             if not dispatched:
                 from tools.registry import tool_error
-                return tool_error(ADMISSION_ERROR, status="rejected", reason=ADMISSION_FAILED,
+                return tool_error(error, status="rejected", reason=ADMISSION_FAILED,
                                   **({} if batch.detached_only else {"refused": batch.refused}))
             break
         if not dispatched and batch.detached_only:
@@ -562,11 +563,11 @@ def _settle_refused_transcripts(refused: list[dict[str, Any]], live_deleg_id: Op
     update_manifest_statuses(live_deleg_id, refused, home=live_home, completed=completed)
 
 
-def _refuse_unlaunched(batch: _Batch, units: list[_Batch], *, completed: bool) -> None:
+def _refuse_unlaunched(batch: _Batch, units: list[_Batch], error: str, *, completed: bool) -> None:
     entries: list[dict[str, Any]] = []
     for unit in units:
         for i, _, child in unit.children:
-            entry = _fabricated_entry(i, "error", ADMISSION_ERROR, child)
+            entry = _fabricated_entry(i, "error", error, child)
             entry.pop("_child_role", None)
             entry["reason"] = ADMISSION_FAILED
             entries.append(entry)

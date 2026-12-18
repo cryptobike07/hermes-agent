@@ -101,7 +101,10 @@ class DelegationLedger:
         row = _dispatch_row(str(delegation_id), origin_session, origin_session_id, dispatched_at)
         row.update(origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id,
                    owner_pid=owner.pid, owner_birth=owner.started_at, task=stored_task, updated_at=time.time())
-        self._ledger()[str(delegation_id)] = row
+        ledger = self._ledger()
+        if delegation_id in ledger:
+            raise AuthorityRefusal("admission_conflict", field="delegation_id")
+        ledger[str(delegation_id)] = row
 
     def _units_owed_a_resume(self) -> set[str]:
         """The ``unit_id`` of every ``resumable`` or ``expired`` subagent record still owed its report."""
