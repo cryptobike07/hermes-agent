@@ -8,12 +8,14 @@ tell "never attempted" from "possibly done" (an order submitted, a message sent)
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any, Sequence
 
 from gateway.session_transcript import TranscriptReadError
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, coalesce_tool_call_id, message_uid_or_none, tool_call_id_variants, tool_result_id_variants, uid_list,
+    ABSORBED_MESSAGE_UIDS, coalesce_tool_call_id, message_uid_or_none, repair_message_sequence, tool_call_id_variants,
+    tool_result_id_variants, uid_list,
 )
 
 # Enough of each call's arguments to identify the action; the note is not a transcript.
@@ -63,23 +65,49 @@ def _call_line(tc: Any) -> str:
     return f"- {fn.get('name') or '(unnamed tool)'} {args} (call id {coalesce_tool_call_id(tc) or 'unknown'})"
 
 
-def unanswered_tool_calls_record(history: Sequence[dict]) -> str:
-    """Name each tool call of the interrupted turn (after the last user row) that has no result in the
-    tool run right after it, as a note suffix; ``""`` when every call was answered."""
+def _last_turn(history: Sequence[dict]) -> list[dict]:
     start = max((i + 1 for i, m in enumerate(history) if isinstance(m, dict) and m.get("role") == "user"), default=0)
-    lines: list[str] = []
-    turn = list(history[start:])
+    return [m for m in history[start:] if isinstance(m, dict)]
+
+
+def _shown_calls(history: Sequence[dict]) -> list[frozenset[str]]:
+    # One id-variant set per call the replay shows answered, in order: the call survives its sequence repair
+    # with a result in the tool run right after it (Codex interims survive without one).
+    turn = copy.deepcopy(_last_turn(history))
+    repair_message_sequence(None, turn)
+    shown: list[frozenset[str]] = []
     for i, msg in enumerate(turn):
-        if not (isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls")):
+        if msg.get("role") != "assistant":
             continue
-        answered: set[str] = set()
+        results: set[str] = set()
         for follower in turn[i + 1:]:
-            if not (isinstance(follower, dict) and follower.get("role") == "tool"):
+            if follower.get("role") != "tool":
                 break
-            answered.update(tool_result_id_variants(follower.get("tool_call_id")))
-        lines += [_call_line(tc) for tc in msg["tool_calls"] if not tool_call_id_variants(tc) & answered]
+            results |= tool_result_id_variants(follower.get("tool_call_id"))
+        shown += [ids for tc in msg.get("tool_calls") or () if (ids := tool_call_id_variants(tc)) & results]
+    return shown
+
+
+def unanswered_tool_calls_record(history: Sequence[dict], shown: Sequence[dict] | None = None) -> str:
+    """Name each tool call of the interrupted turn (after the last user row of ``history``) that the model
+    will not see with a result, as a note suffix; ``""`` when it sees every one. ``shown`` is the replay
+    history (default ``history``). A call counts as seen when one call of ``shown`` with a matching id
+    survives sequence repair with its result; each such call accounts for one call of ``history``, in
+    order, so an id reused in a later round of the turn is still named."""
+    unclaimed = _shown_calls(history if shown is None else shown)
+    lines: list[str] = []
+    for msg in _last_turn(history):
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or ():
+            ids = tool_call_id_variants(tc)
+            claim = next((n for n, shown_ids in enumerate(unclaimed) if shown_ids & ids), None)
+            if claim is None:
+                lines.append(_call_line(tc))
+            else:
+                del unclaimed[claim]
     if not lines:
         return ""
     more = f"\n- … and {len(lines) - _MAX_CALLS} more" if len(lines) > _MAX_CALLS else ""
-    return ("\n\nThese tool calls of the interrupted turn have NO recorded result (outcome UNKNOWN; they may have "
-            "run) and are not shown in the history:\n" + "\n".join(lines[:_MAX_CALLS]) + more)
+    return ("\n\nThese tool calls of the interrupted turn have no result in the history (outcome UNKNOWN; they "
+            "may have run):\n" + "\n".join(lines[:_MAX_CALLS]) + more)

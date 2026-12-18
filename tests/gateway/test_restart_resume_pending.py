@@ -319,6 +319,21 @@ class TestResumePendingSystemNote:
         assert "submit_order" in seen and '"sku": "SKU-7"' in seen and "call_order_1" in seen
         assert "outcome UNKNOWN" in seen
 
+    def test_id_reused_by_an_unanswered_later_round_is_still_named(self):
+        """A result for an id in round 1 of a turn does not answer a later call that reuses the id (providers
+        with constant ids); host-fed histories reach the note unrepaired and un-uniquified."""
+        def call(name):
+            return {"id": "call_0", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        history = [
+            {"role": "user", "content": "read the file, then tell Bob"},
+            {"role": "assistant", "content": "", "tool_calls": [call("read_file")]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "data"},
+            {"role": "assistant", "content": "", "tool_calls": [call("send_message")]},
+        ]
+        note, _ = _prepare_resume_pending_message("restart_timeout", "", interactive=True, history=history)
+        assert "- send_message {} (call id call_0)" in note
+        assert note.count("(call id ") == 1
+
     # answers = stored results (read first, then write); named = calls the note must list;
     # shown = tool results the model-facing history keeps.
     @pytest.mark.parametrize(('case', 'answers', 'text', 'named', 'shown'), [
@@ -332,6 +347,9 @@ class TestResumePendingSystemNote:
         pytest.param('addressed', 1, '', set(), ['read data'], id='later-addressed-message'),
         pytest.param('mismatched', 1, '', set(), ['read data'], id='last-user-mismatch'),
         pytest.param('read_failure', 1, '', set(), ['read data'], id='evidence-read-fails'),
+        pytest.param('split_calls', 2, '', set(), ['read data', 'saved'], id='one-call-per-assistant-row'),
+        pytest.param('chatter_between', 2, '', {'call_write'}, ['read data'], id='observed-chatter-between-results'),
+        pytest.param('reused_id', 0, '', {'call_write'}, ['read data'], id='reused-id-second-round-unanswered'),
     ])
     def test_reopened_transcript_names_only_missing_results(self, tmp_path, case, answers, text, named, shown):
         from gateway.run_turn_runner import TurnRunner
@@ -344,13 +362,23 @@ class TestResumePendingSystemNote:
         if case == 'merged':
             store.append_to_transcript(sid, {'role': 'user', 'content': 'first instruction'})
         store.append_to_transcript(sid, {'role': 'user', 'content': 'read then write'})
-        store.append_to_transcript(sid, {'role': 'assistant', 'content': '', 'tool_calls': [
+        calls = [
             {'id': 'call_read', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}},
             {'id': 'fc_item', 'call_id': 'call_write', 'type': 'function',
              'function': {'name': 'write_file', 'arguments': '{"path":"target.txt"}'}},
-        ]})
+        ]
+        if case == 'reused_id':
+            # An answered first round reads under the id the unanswered write reuses.
+            store.append_to_transcript(sid, {'role': 'assistant', 'content': '', 'tool_calls': [
+                dict(calls[1], function={'name': 'read_file', 'arguments': '{}'})]})
+            store.append_to_transcript(sid, {'role': 'tool', 'tool_call_id': 'call_write', 'content': 'read data'})
+            calls = calls[1:]
+        for row_calls in ([calls[:1], calls[1:]] if case == 'split_calls' else [calls]):
+            store.append_to_transcript(sid, {'role': 'assistant', 'content': '', 'tool_calls': row_calls})
         results = [('call_read', 'read data'), ('call_write', 'saved')][:answers]
-        for call_id, result in results:
+        for n, (call_id, result) in enumerate(results):
+            if case == 'chatter_between' and n:
+                store.append_to_transcript(sid, {'role': 'user', 'content': 'side chatter', 'observed': True})
             store.append_to_transcript(sid, {'role': 'tool', 'tool_call_id': call_id, 'content': result})
         if case in ('observed', 'addressed'):
             store.append_to_transcript(sid, {'role': 'user', 'content': 'later message', 'observed': case == 'observed'})
@@ -363,7 +391,7 @@ class TestResumePendingSystemNote:
             assert reopened.get_or_create_session(source).session_id == sid
             ctx = TurnContext(source=source, session_id=sid, session_key=entry.session_key, message=text,
                               history=reopened.load_transcript(sid), user_config={},
-                              channel_prompt='observed Telegram group context' if case in ('observed', 'addressed') else None)
+                              channel_prompt='observed Telegram group context' if case in ('observed', 'addressed', 'chatter_between') else None)
             if case == 'mismatched':
                 ctx.history[0]['message_uid'] = 'different-user'
             turn = TurnRunner(runner, ctx)
@@ -385,6 +413,7 @@ class TestResumePendingSystemNote:
             for call_id in ('call_read', 'call_write'):
                 assert (f'call id {call_id})' in ctx.message) == (call_id in named)
             assert ('write_file' in ctx.message and 'target.txt' in ctx.message) == ('call_write' in named)
+            assert ctx.message.count('(call id ') == len(named)
             assert ('outcome UNKNOWN' in ctx.message) == bool(named)
             assert [m['content'] for m in history if m['role'] == 'tool'] == shown
             assert persist == (text or ctx.message)
