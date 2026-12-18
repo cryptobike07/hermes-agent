@@ -4,6 +4,7 @@
 // paused while it runs, or held with no Resume to release it.
 import { afterEach, expect, it, vi } from 'vitest'
 
+import { USER_STOP } from '@/api/pending-stops'
 import { stopInterruptParams } from '@/app/session/hooks/use-prompt-actions/stop-turn'
 import {
   $queuedPromptsBySession,
@@ -65,5 +66,5 @@ it('asks the owner to hold a compressed chat’s queue, parked under its lineage
   })
   reconcileOwnerQueueHold('root', true)
 
-  expect(stopInterruptParams('runtime', ['tip', 'runtime'])).toEqual({ session_id: 'runtime', hold_queue: true })
+  expect(stopInterruptParams('runtime', ['tip', 'runtime'])).toEqual({ session_id: 'runtime', hold_queue: true, [USER_STOP]: true })
 })

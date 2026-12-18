@@ -1,3 +1,4 @@
+import { USER_STOP } from '@/api/pending-stops'
 import type { ClientSessionState } from '@/app/types'
 import { clearClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
@@ -162,6 +163,7 @@ export function clearStoppedTurnPanels(sessionId: string): void {
  * `session.interrupt` params for a Stop. A Stop / Esc halt parks the session's queue first (send-now
  * unparks it, since that interrupt exists to reach the queue); an owner that holds its own queue is
  * asked to (`hold_queue`) so it does not run the next queued message the panel shows paused.
+ * `USER_STOP` lets the gateway client fence it to the run that was clicked (api/pending-stops.ts).
  */
 export function stopInterruptParams(liveId: string, queueKeys: (null | string | undefined)[]): Record<string, unknown> {
   // The composer parks a queue under its lineage root: after compression the selected id is the tip.
@@ -169,5 +171,5 @@ export function stopInterruptParams(liveId: string, queueKeys: (null | string | 
   const keys = queueKeys.flatMap(key => [key, resolveComposerSessionKey(key, sessions)])
   const hold = keys.some(key => isQueueParked(key) && ownerHoldsQueueOf(key))
 
-  return hold ? { session_id: liveId, hold_queue: true } : { session_id: liveId }
+  return { session_id: liveId, ...(hold ? { hold_queue: true } : {}), [USER_STOP]: true }
 }

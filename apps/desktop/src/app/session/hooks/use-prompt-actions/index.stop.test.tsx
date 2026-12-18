@@ -1,6 +1,7 @@
 import { cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { USER_STOP } from '@/api/pending-stops'
 import { getLatestSessionMessages } from '@/hermes'
 import { textPart } from '@/lib/chat-messages'
 import {
@@ -112,7 +113,8 @@ describe('main chat Stop', () => {
 
     expect(requestGateway).toHaveBeenCalledWith('session.interrupt', {
       session_id: RUNTIME_SESSION_ID,
-      hold_queue: true
+      hold_queue: true,
+      [USER_STOP]: true
     })
   })
 
