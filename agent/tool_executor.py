@@ -45,9 +45,10 @@ from agent.inline_tool_executors import (
 )
 from agent.message_metadata import stamp_data_use
 from agent.session_persistence import sync_rewritten_tool_rows
+from agent.tool_dispatch_evidence import refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
-    _NEVER_PARALLEL_TOOLS, _blocked_tool_result, _is_destructive_command, _append_subdir_hint_to_multimodal,
-    _plan_tool_batch_segments, _pruned_arguments_block, make_tool_result_message,
+    _NEVER_PARALLEL_TOOLS, _TerminalPostClaim, _blocked_tool_result, _bound_post_claim, _is_destructive_command, _release_post_claim,
+    _append_subdir_hint_to_multimodal, _plan_tool_batch_segments, _pruned_arguments_block, make_tool_result_message,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from terminal_backends.lifecycle import get_active_env
@@ -674,6 +675,11 @@ def _dispatch_authorized_once(
         elif callback is not None:
             callback()
 
+    def _blocked(body: dict[str, Any] | None, error_type: str, decision=None) -> str:
+        _advance_start_order()
+        state.blocked = True
+        return _blocked_tool_result(agent, ref, block_body=body, block_error_type=error_type, guardrail_decision=decision)
+
     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
@@ -701,20 +707,18 @@ def _dispatch_authorized_once(
             guardrail_decision = None
 
     if block_body is not None or guardrail_decision is not None:
-        _advance_start_order()
-        state.blocked = True
-        return _blocked_tool_result(
-            agent, ref,
-            block_body=block_body, block_error_type=block_error_type, guardrail_decision=guardrail_decision,
-        )
+        return _blocked(block_body, block_error_type, guardrail_decision)
 
+    from agent.terminal_approval_batch import prepare_current_terminal
+    prepare_current_terminal(ref)
+    # Before the start is announced: a call refused here never ran, so it must not show as started.
+    if (dispatch_refusal := refuse_unrecorded_dispatch(agent, ref)) is not None:
+        return _blocked(dispatch_refusal, dispatch_refusal["error"])
+    _release_post_claim()
     if ref.name == "memory":
         agent._turns_since_memory = 0
     elif ref.name == "skill_manage":
         agent._iters_since_skill = 0
-
-    from agent.terminal_approval_batch import prepare_current_terminal
-    prepare_current_terminal(ref)
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
     if emit_tool_start and ref.name != "tool_call":
         emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
@@ -844,10 +848,10 @@ def _resolve_sequential_tool_timeout() -> float | None:
 _SEQUENTIAL_DEADLINE_EXEMPT_TOOLS = frozenset({"delegate_task", "manage_connections"})
 
 
-def _abandoned_sequential_result(agent, ref: _ToolCallRef, message: str, result_cls, **outcome) -> _ManagedToolResult:
-    """Emit the terminal post_tool_call for a worker the sequential runner gave up on
-    (timeout / interrupt) and wrap ``message`` in its marker ``result_cls``."""
-    ref.emit_post(agent, message, **outcome)
+def _abandoned_sequential_result(agent, ref: _ToolCallRef, message: str, result_cls, post_claim: _TerminalPostClaim, **outcome) -> _ManagedToolResult:
+    """Report a call the runner gave up on (timeout / interrupt) unless its worker reported it blocked first; wrap ``message``."""
+    if post_claim.claim():
+        ref.emit_post(agent, message, **outcome)
     return _ManagedToolResult(result=result_cls(message), args=ref.args, middleware_trace=ref.trace, blocked=False, dispatched=True)
 
 
@@ -913,7 +917,7 @@ def _run_sequential_tool_execution_middleware(
     if prepared is not None:
         authorization_gate = prepared.batch.authorization_gate
         executor = prepared.batch.executor
-        worker_tid = prepared.tids
+        worker_tid, post_claim = prepared.tids, prepared.post_claim
         future = prepared.future
     else:
         authorization_gate = None
@@ -925,9 +929,10 @@ def _run_sequential_tool_execution_middleware(
     if prepared is None:
         authorization_gate = _ConcurrentToolAuthorizationGate()
         worker_tid: list[int] = []
+        post_claim = _TerminalPostClaim()
 
     def _run() -> _ManagedToolResult:
-        with _registered_tool_worker(agent) as tid:
+        with _registered_tool_worker(agent) as tid, _bound_post_claim(post_claim):
             worker_tid.append(tid)
             return _run_agent_tool_execution_middleware(agent, authorization_gate=authorization_gate, **kwargs)
 
@@ -981,7 +986,7 @@ def _run_sequential_tool_execution_middleware(
         future.cancel()
         if state == "timeout":
             _interrupt_worker_tids(agent, worker_tid)
-        return _abandoned_sequential_result(agent, ref, message, result_cls, **outcome)
+        return _abandoned_sequential_result(agent, ref, message, result_cls, post_claim, **outcome)
     finally:
         # Never join a wedged worker (daemon pool also keeps it out of the atexit join).
         if prepared is None:
