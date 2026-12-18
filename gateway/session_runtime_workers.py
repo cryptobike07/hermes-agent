@@ -356,6 +356,8 @@ def stop_authority_work(authority):
             live.pending_retry_pending = False
             live.pending_retry_local_info = False
     from gateway.run_runtime import stop_authority_turns
+    # Every join poll repeats it: a worker that turns up mid-join gets the same mode (hand-off or
+    # Stop) as the first ones.
     stop_authority_turns(authority, in_process=True)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
