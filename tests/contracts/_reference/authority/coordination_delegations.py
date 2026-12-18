@@ -96,15 +96,18 @@ class DelegationLedger:
     def _ledger(self) -> dict[str, dict[str, Any]]:
         return self._table("async_delegations")
 
-    def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str, origin_ui_session_id: str, parent_session_id: Optional[SessionId], dispatched_at: float, owner: OwnerStamp, task: JsonValue, origin_session_id: str = '') -> None:
-        stored_task = _json_value(task)
-        row = _dispatch_row(str(delegation_id), origin_session, origin_session_id, dispatched_at)
-        row.update(origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id,
-                   owner_pid=owner.pid, owner_birth=owner.started_at, task=stored_task, updated_at=time.time())
+    def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str, origin_ui_session_id: str, parent_session_id: Optional[SessionId], dispatched_at: float, owner: OwnerStamp, task: JsonValue, origin_session_id: str = '',
+                                   siblings: Sequence[tuple[DelegationId, JsonValue]] = ()) -> None:
         ledger = self._ledger()
-        if delegation_id in ledger:
-            raise AuthorityRefusal("admission_conflict", field="delegation_id")
-        ledger[str(delegation_id)] = row
+        additions = {}
+        for did, payload in ((delegation_id, task), *siblings):
+            if did in ledger or did in additions:
+                raise AuthorityRefusal("admission_conflict", field="delegation_id")
+            row = _dispatch_row(str(did), origin_session, origin_session_id, dispatched_at)
+            row.update(origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id,
+                       owner_pid=owner.pid, owner_birth=owner.started_at, task=_json_value(payload))
+            additions[str(did)] = row
+        ledger.update(additions)
 
     def _units_owed_a_resume(self) -> set[str]:
         """The ``unit_id`` of every ``resumable`` or ``expired`` subagent record still owed its report."""

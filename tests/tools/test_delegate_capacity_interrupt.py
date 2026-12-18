@@ -221,6 +221,9 @@ def test_rejected_background_child_stops_with_parent(
             request_stop(stop_message)
         continue_admission.set()
         assert child.started.wait(5)
+        assert not getattr(child, "_delegation_unit_id", None)
+        if background_child is not None:
+            assert getattr(background_child, "_delegation_unit_id", None) == accepted_ids[0]
         if stop_timing == "running":
             request_stop(stop_message)
 
