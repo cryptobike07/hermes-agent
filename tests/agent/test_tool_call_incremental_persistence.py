@@ -968,7 +968,7 @@ def test_flush_archived_same_session_row_id_fills_active_clone(tmp_path):
 
 
 @pytest.mark.parametrize("committed", [False, True])
-@pytest.mark.parametrize("batch", ["result", "projected", "pending_user"])
+@pytest.mark.parametrize("batch", ["result", "projected", "pending_user", "pre_exec"])
 def test_result_flush_retries_one_logical_write_after_lost_ack(tmp_path, monkeypatch, committed, batch):
     agent = _make_agent()
     sid = "result-retry"
@@ -983,14 +983,18 @@ def test_result_flush_retries_one_logical_write_after_lost_ack(tmp_path, monkeyp
     def result():
         return make_tool_result_message("read_file", "same bytes", "call")
 
-    messages = [result()]
-    if batch != "result":
-        call = {"id": "call", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
-        messages.insert(0, {"role": "assistant", "content": None, "tool_calls": [call]})
-        messages.append({"role": "assistant", "content": "done"})
-    if batch == "pending_user":
-        from agent.turn_context import _stage_turn_user_message
+    from agent.turn_context import _stage_turn_user_message
 
+    call = {"id": "call", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    request = {"role": "assistant", "content": None, "tool_calls": [call]}
+    messages = [result()]
+    if batch in ("projected", "pending_user"):
+        messages = [request, result(), {"role": "assistant", "content": "done"}]
+    if batch == "pre_exec":
+        # The request is written before its tool runs; the result follows in a later flush.
+        user, _ = _stage_turn_user_message(agent, "read", None, None, None, None, None)
+        messages = [user, request]
+    if batch == "pending_user":
         user, _ = _stage_turn_user_message(agent, "read", None, None, None, None, None)
         with monkeypatch.context() as scoped:
             scoped.setattr(type(db.messages), "append_batch", MagicMock(side_effect=sqlite3.OperationalError("busy")))
@@ -1000,11 +1004,15 @@ def test_result_flush_retries_one_logical_write_after_lost_ack(tmp_path, monkeyp
         scoped.setattr(type(db.messages), "append_batch", lose_ack)
         assert agent._flush_messages_to_session_db(messages) is False
     assert len(transcript_rows(db, sid)) == (len(messages) if committed else 0)
+    if batch == "pre_exec":
+        messages.append(result())
     assert agent._flush_messages_to_session_db(messages)
     assert [row["role"] for row in transcript_rows(db, sid)] == [msg["role"] for msg in messages]
     if batch != "result":
         saved = _durable_messages(tmp_path / "state.db", sid)
-        assert saved[-3]["_tool_call_uids"]["call"] == saved[-2]["_tool_call_uid"]
+        saved_request = next(msg for msg in saved if msg.get("tool_calls"))
+        saved_result = next(msg for msg in saved if msg["role"] == "tool")
+        assert saved_request["_tool_call_uids"]["call"] == saved_result["_tool_call_uid"]
     messages.append(result())
     assert agent._flush_messages_to_session_db(messages)
     rows = [row for row in transcript_rows(db, sid) if row["role"] == "tool"]

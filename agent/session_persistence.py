@@ -356,9 +356,10 @@ def _new_message(row: dict[str, Any]) -> NewMessage:
 
 
 def _reserve_tool_batch_uids(agent, rows: list[dict], messages: list[dict]) -> None:
-    # A projected request and its results can commit together. Retrying just the results by
-    # identity would insert a second, unanswered request after a lost acknowledgement.
-    if not any(row["role"] == "tool" for row in rows):
+    # A commit can outlive its acknowledgement. The request is written alone before its tools run, or
+    # together with its results; a retry that does not carry the IDs of that first write inserts a
+    # second request, and later results pair with only one of the two.
+    if not any(row["role"] == "tool" or (row["role"] == "assistant" and row["tool_calls"]) for row in rows):
         return
     staged_user = getattr(agent, "_issued_turn_user_uid", None)
     for row in rows:
