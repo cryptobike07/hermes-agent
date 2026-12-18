@@ -1,15 +1,22 @@
 """Shutdown counts managed claims and retains profile ownership until actual threads stop."""
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from tests.waiting import async_wait_until
 
-from gateway import run_runtime
+from agent import provider_outage_budget as budget
+from agent.interrupt_compat import request_hard_interrupt
+from agent.turn_finalizer import _settle_leftover_steer
+from gateway import run_runtime, session_runtime_workers
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.session_authorities import SessionAuthorities
+from persistence_assembly import open_persistence, profile_scope
+from run_agent import AIAgent
 
 
 @pytest.mark.asyncio
@@ -319,3 +326,46 @@ def test_shutdown_interrupt_reaches_counted_side_agents():
                              _interrupt_deferred_agent_workers=lambda reason: 0)
     GatewayShutdownMixin._interrupt_running_agents(runner, 'Gateway shutting down')
     assert interrupts == ['Gateway shutting down']
+
+
+def _stored_agent(home):
+    with patch("model_tools.get_tool_definitions", return_value=[]), \
+         patch("model_tools.check_toolset_requirements", return_value={}), \
+         patch("agent.process_bootstrap.OpenAI"), \
+         patch("agent.model_metadata.fetch_model_metadata", return_value={}):
+        agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",
+                        quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="tg-runtime-stop")
+    agent.persistence = open_persistence(profile_scope(home=home), eager=True)
+    return agent
+
+
+def _profile_retire(agent):
+    live = SimpleNamespace(route='route', event_stream=SimpleNamespace(execution={'execution_generation': 2}))
+    authority = SimpleNamespace(sessions={'s': live}, pending_stops={}, adopted={}, _managed_workers={},
+                                _turn_workers={1: (SimpleNamespace(worker_done=threading.Event()), [agent])},
+                                _side_agents={}, runner=SimpleNamespace(_running_agents={'route': agent}))
+    session_runtime_workers.stop_authority_work(authority)
+
+
+def _shutdown_drain(agent):
+    authority = SimpleNamespace(sessions={}, pending_stops={}, adopted={}, _side_agents={object(): [agent]})
+    request_hard_interrupt(agent, 'Gateway shutting down', tool_reason='gateway shutdown')
+    session_runtime_workers.interrupt_side_agents(SimpleNamespace(session_authority=authority), 'Gateway shutting down')
+
+
+@pytest.mark.parametrize('stop', [_profile_retire, _shutdown_drain], ids=['profile-retire', 'shutdown-drain'])
+def test_a_runtime_stop_is_not_the_persons_stop(tmp_path, stop):
+    """A profile retire or shutdown drain interrupts the turn as a shutdown: the leftover steer is handed back and
+    the chat's open provider outage stays open for the next boot, as after any gateway restart."""
+    agent = _stored_agent(tmp_path)
+    try:
+        charged = budget.charge_for_agent(agent, 5)
+        assert charged is not None and charged.allowed
+        assert agent.steer('leftover') is True
+        stop(agent)
+        result = {}
+        assert _settle_leftover_steer(agent, result) is False
+        assert result.get('pending_steer') == 'leftover'
+        assert json.loads(agent.persistence.state_meta.get(charged.route.key))['closed_reason'] is None
+    finally:
+        agent.persistence.close()

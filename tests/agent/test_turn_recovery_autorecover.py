@@ -1,12 +1,16 @@
 """Bounded post-exhaustion auto-recovery ladder (#85426, #107307): fallback first, transient
 outages only, visible on every surface, interrupt cancels."""
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from agent.error_classifier import classify_api_error
+from agent.interrupt_control import TurnEndSettlement
+from agent.provider_outage_budget import route_for
 from agent.turn_api_error import settle_unrecovered_error
+from agent.turn_interrupt_exit import interruptible_backoff_sleep as _real_backoff_sleep
 from agent.turn_recovery_autorecover import ladder_wait_seconds
 from agent.turn_retry_state import TurnRetryState
 
@@ -70,12 +74,20 @@ class _Agent:
         return lambda *args, **kwargs: None
 
 
-def _settle(agent, err, retry=None):
+def _ladder_wait(agent, *args, **kwargs):
+    """The ladder's wait: a pending interrupt ends it through the real interrupt exit, else ``agent.sleep_outcome``."""
+    if agent._interrupt_requested is True:
+        return _real_backoff_sleep(agent, *args, **kwargs)
+    return agent.sleep_outcome
+
+
+def _settle(agent, err, retry=None, *, retry_count=3):
+    """``retry_count`` below the 3 retries takes the ordinary retry backoff (unpatched) instead of the ladder."""
     retry = retry or TurnRetryState(primary_recovery_attempted=True)
     classified = classify_api_error(err, provider=agent.provider)
     with patch("agent.conversation_loop._credential_refresh_profile", lambda a: None), \
             patch("agent.conversation_loop._arm_fallback_restart", lambda a, m, s, r: s), \
-            patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda agent, *a, **k: agent.sleep_outcome), \
+            patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", _ladder_wait), \
             patch("agent.turn_api_error.max_retries_exhausted_result", lambda *a, **k: {"failed": True}), \
             patch("agent.turn_api_error.nonretryable_client_error_result", lambda *a, **k: {"failed": True, "nonretryable": True}):
         return settle_unrecovered_error(
@@ -83,7 +95,7 @@ def _settle(agent, err, retry=None):
             error_msg=str(err).lower(), is_context_length_error=False, is_rate_limited=False,
             _is_zai_coding_overload=False, _provider=agent.provider, _base="http://x", _model="m",
             messages=[], api_messages=[], api_kwargs=None, active_system_prompt=None,
-            conversation_history=None, approx_tokens=0, retry_count=3, max_retries=3,
+            conversation_history=None, approx_tokens=0, retry_count=retry_count, max_retries=3,
             compression_attempts=0, api_call_count=1,
         ), retry
 
@@ -157,3 +169,134 @@ def test_interrupt_during_ladder_wait_returns_interrupted_result():
     verdict, retry = _settle(agent, _Err(503, "down"))
     assert verdict.action == "return" and verdict.result["interrupted"] is True
     assert retry.auto_recovery_cycles_used == 1
+
+
+# ── the ladder spends the chat's durable outage budget ─────────────────────────────────────────
+
+T0 = 1_800_000_000.0
+
+
+class _StoredAgent(_Agent):
+    """A Telegram chat's agent bound to a real store: the chat and route the outage budget keys on."""
+    session_id, base_url, model = "tg-1", "http://x", "m"
+    _user_stop = False
+
+    def __init__(self, persistence):
+        super().__init__(platform="telegram")
+        self.persistence = persistence
+
+    def interrupt(self, *, user_stop):
+        """A pending interrupt: the person's Stop, or (``user_stop=False``) a gateway shutdown's."""
+        self._interrupt_requested, self._user_stop = True, user_stop
+
+    def _settle_turn_end_steer(self):
+        stop, self._interrupt_requested, self._user_stop = self._user_stop, False, False
+        return TurnEndSettlement(None, stop)
+
+
+@pytest.fixture
+def boot(tmp_path):
+    """A fresh store handle per call on one home: each call is a gateway restart."""
+    from persistence_assembly import open_persistence, profile_scope
+    handles = []
+
+    def _boot():
+        while handles:
+            handles.pop().close()
+        handles.append(open_persistence(profile_scope(home=tmp_path), eager=True))
+        return _StoredAgent(handles[0])
+
+    yield _boot
+    while handles:
+        handles.pop().close()
+
+
+def _record(agent):
+    route = route_for(agent)
+    assert route is not None
+    return json.loads(agent.persistence.state_meta.get(route.key))
+
+
+def test_restarted_ladder_continues_the_outage_instead_of_refilling_it(boot):
+    first = boot()
+    verdict, _ = _settle(first, _Err(503, "down"))
+    assert verdict.action == "continue" and "(cycle 1/5)" in first.statuses[0]
+    began = _record(first)["first_outage_at"]
+    second = boot()  # restart: a new process, a new agent and a new per-call retry state
+    verdict, retry = _settle(second, _Err(503, "down"))
+    assert verdict.action == "continue" and "(cycle 2/5)" in second.statuses[0] and retry.auto_recovery_cycles_used == 2
+    assert _record(second)["first_outage_at"] == began and _record(second)["remaining_attempts"] == 3
+
+
+def test_ladder_at_the_deadline_surfaces_expiry_and_does_not_wait(boot, monkeypatch):
+    from agent import provider_outage_budget as budget
+    clock = [T0]
+    monkeypatch.setattr(budget, "_now", lambda: clock[0])
+    _settle(boot(), _Err(503, "down"))
+    clock[0] = T0 + 1800  # a restart half an hour in: the same outage, cycle 2
+    resumed = boot()
+    _settle(resumed, _Err(503, "down"))
+    assert "(cycle 2/5)" in resumed.statuses[0]
+    agent = boot()
+    clock[0] = _record(agent)["deadline_at"]
+    agent.sleep_outcome = AssertionError  # never reached: no wait at or after the deadline
+    verdict, retry = _settle(agent, _Err(503, "down"))
+    assert verdict.action == "return" and verdict.result == {"failed": True}
+    assert agent.waits == [] and "outage budget ran out" in agent.statuses[-1]
+    assert _record(agent)["closed_reason"] == "expired" and retry.auto_recovery_cycles_used == 0
+
+
+@pytest.mark.parametrize("user_stop,closed", [(True, "stopped"), (False, None)])
+def test_only_the_persons_stop_in_the_ladder_wait_closes_the_outage(boot, user_stop, closed):
+    """A hard Stop closes it for good; a shutdown's interrupt leaves it open for the next boot's step."""
+    agent = boot()
+    agent.interrupt(user_stop=user_stop)
+    verdict, _ = _settle(agent, _Err(503, "down"))
+    assert verdict.action == "return" and verdict.result["interrupted"] is True
+    assert _record(agent)["closed_reason"] == closed
+
+
+def test_a_stop_in_the_ordinary_retry_after_a_ladder_wait_ends_the_outage(boot):
+    agent = boot()
+    verdict, _ = _settle(agent, _Err(503, "down"))
+    assert verdict.action == "continue"  # cycle 1/5 spent; the ordinary retries run again
+    agent.interrupt(user_stop=True)
+    verdict, _ = _settle(agent, _Err(503, "down"), retry_count=1)  # the Stop lands in that retry's backoff
+    assert verdict.action == "return" and verdict.result["interrupted"] is True
+    assert _record(agent)["closed_reason"] == "stopped"
+    # The stopped turn's spent cycle does not carry into the chat's next request.
+    after = boot()
+    verdict, _ = _settle(after, _Err(503, "down"))
+    assert "(cycle 1/5)" in after.statuses[0] and _record(after)["remaining_attempts"] == 4
+
+
+def test_the_turn_end_stop_settlement_closes_the_outage(boot):
+    """A Stop that cancels the retried request itself ends the turn in the finalizer's settlement, not at the
+    interrupt exit."""
+    from agent.turn_finalizer import _settle_leftover_steer
+    agent = boot()
+    verdict, _ = _settle(agent, _Err(503, "down"))
+    assert verdict.action == "continue"
+    agent.interrupt(user_stop=True)
+    assert _settle_leftover_steer(agent, {}) is True
+    assert _record(agent)["closed_reason"] == "stopped"
+
+
+def test_a_connection_failure_keeps_the_per_call_ladder_and_spares_the_routes_budget(boot):
+    """No HTTP answer (connection refused) may be this machine's own network: its cycles count per call and spend no
+    durable budget, so a real 503 on the same chat and route afterwards still gets its full ladder."""
+    agent = boot()
+    retry = TurnRetryState(primary_recovery_attempted=True)
+    refused = _Err(None, "[Errno 111] Connection refused")
+    assert classify_api_error(refused, provider=agent.provider).error_context.get("transport") == "connection"
+    for cycle in range(1, 6):
+        verdict, _ = _settle(agent, refused, retry=retry)
+        assert verdict.action == "continue" and f"(cycle {cycle}/5)" in agent.statuses[-1]
+    verdict, _ = _settle(agent, refused, retry=retry)
+    assert verdict.action == "return" and "gave up after 5 cycles" in agent.statuses[-1]
+    route = route_for(agent)
+    assert route is not None and agent.persistence.state_meta.get(route.key) is None
+    after = boot()
+    verdict, _ = _settle(after, _Err(503, "Service temporarily unavailable"))
+    assert verdict.action == "continue" and "(cycle 1/5)" in after.statuses[0]
+    assert _record(after)["remaining_attempts"] == 4
