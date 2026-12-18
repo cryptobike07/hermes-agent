@@ -137,6 +137,7 @@ def load_completed_results(prefix: str = "") -> dict:
     except OSError:
         logger.warning("Could not read retained process results", exc_info=True)
         return results
+    withheld, failure = [], None
     for path in paths:
         if not path.stem.startswith(prefix):
             continue
@@ -144,7 +145,12 @@ def load_completed_results(prefix: str = "") -> dict:
             record = json.loads(path.read_text(encoding="utf-8-sig"))
             if record["id"] != path.stem or not re.fullmatch(r"proc_[\w]+", record["id"]):
                 continue
-            if not _owns_result(owner, record.get("parent_session_id")):
+            parent = record.get("parent_session_id")
+            # An outage is process-wide: after one failed proof, later ones in this load would fail the same way.
+            if failure is not None and parent and parent != owner:
+                withheld.append(path.stem)
+                continue
+            if not _owns_result(owner, parent):
                 continue
             session = ProcessSession(
                 **{key: record[key] for key in _RESULT_FIELDS}, _retained_result=True,
@@ -153,6 +159,14 @@ def load_completed_results(prefix: str = "") -> dict:
             )
             session._completion_event.set()
             results[session.id] = session
-        except (OSError, ValueError, KeyError, TypeError, *STORE_FAILURES):
+        except (ConfigBackendUnavailable, *STORE_FAILURES) as exc:
+            failure = exc
+            withheld.append(path.stem)
+        except (OSError, ValueError, KeyError, TypeError):
             logger.debug("Skipping unreadable process result %s", path.name, exc_info=True)
+    if withheld:
+        # Withheld, not dropped: without proof of the parent the receipts stay on disk for the next read.
+        logger.warning("Could not verify access to %d retained process result(s) (%s): %s. Retry once the config "
+                       "backend and session store answer; if state.db is missing or corrupt, run `hermes doctor`.",
+                       len(withheld), failure, ", ".join(withheld))
     return results

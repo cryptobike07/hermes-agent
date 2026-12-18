@@ -13,6 +13,7 @@ resolved. Regression coverage for #139377 and #139699.
 import asyncio
 from contextlib import closing
 import json
+import logging
 import queue
 import sqlite3
 from types import SimpleNamespace
@@ -287,8 +288,7 @@ def test_retained_exit_without_a_session_store_remains_inspectable(tmp_path, mon
     assert not (tmp_path / 'state.db').exists()
 
 
-@pytest.mark.asyncio
-async def test_retained_exit_reports_admission_of_each_batched_process_after_compression(messaging):
+def _compress_messaging(messaging):
     from persistence.conversation.lineage import CompressionChild
     from persistence.conversation.messages import NewMessage
 
@@ -298,6 +298,13 @@ async def test_retained_exit_reports_admission_of_each_batched_process_after_com
                                          [NewMessage.from_live({'role': 'user', 'content': 'summary'})],
                                          require_compression_lease=False)
     assert runner.session_store.advance_compression_session(messaging.route, root, child) is not None
+    return child
+
+
+@pytest.mark.asyncio
+async def test_retained_exit_reports_admission_of_each_batched_process_after_compression(messaging):
+    db, runner, root = messaging.authority.persistence, messaging.runner, messaging.owner
+    child = _compress_messaging(messaging)
     events = [messaging.event('completion', session_id=process, parent_session_id=child, exit_code=7, output='done')
               for process in ('proc_one', 'proc_two')]
     accepted = await asyncio.gather(*(runner._enqueue_process_completion_notification('done', e) for e in events))
@@ -328,6 +335,40 @@ async def test_retained_exit_matches_only_the_settled_local_process_incarnation(
         assert _poll_retained(dict(event, started_at=2.0))['completion_handoff']['admission'] == 'unknown'
         assert 'completion_handoff' not in _poll_retained(event, notify=False)
     assert len(gateway.rows(primary, sid)) == 1
+
+
+def test_retained_exit_requires_proof_after_compression_during_config_outage(messaging, monkeypatch, caplog):
+    from gateway.session_context import scoped_current_session_id
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from terminal_backends.process_registry import ProcessRegistry
+    from terminal_backends.process_registry_results import load_completed_results
+
+    event = messaging.event('completion', exit_code=7)
+    _poll_retained(event)
+    _poll_retained(messaging.event('completion', session_id='proc_two', exit_code=3))
+    child = _compress_messaging(messaging)
+    _poll_retained(messaging.event('completion', session_id='proc_mine', parent_session_id=child, exit_code=5))
+    reads = []
+
+    def unavailable():
+        reads.append('config')
+        raise ConfigBackendUnavailable('offline')
+
+    def withheld():
+        return [r for r in caplog.records if 'Could not verify access' in r.getMessage()]
+
+    with scoped_current_session_id(child):
+        with monkeypatch.context() as outage:
+            outage.setattr('hermes_cli.config.load_config_readonly', unavailable)
+            with caplog.at_level(logging.WARNING, logger='terminal_backends.process_registry'):
+                # One outage withholds every foreign parent's receipt after one failed proof, under one WARNING.
+                assert set(load_completed_results()) == {'proc_mine'}
+                assert len(reads) == 1 and len(withheld()) == 1
+                message = withheld()[0].getMessage()
+                assert 'proc_job' in message and 'proc_two' in message and 'proc_mine' not in message
+                assert ProcessRegistry().poll(event['session_id'])['status'] == 'not_found'
+        assert {r.levelno for r in withheld()} == {logging.WARNING}
+        assert ProcessRegistry().poll(event['session_id'])['exit_code'] == 7
 
 
 def test_retained_exit_survives_config_outage_during_admission_lookup(tmp_path, monkeypatch):
