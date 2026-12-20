@@ -70,8 +70,8 @@ def test_prune_preserves_the_report_route_during_a_refused_continue(backend, sco
     # CONTRACT: a claimed child's unit survives age pruning; a refused continue leaves it owed and routable; once its
     # give-up is recorded the route is prunable.
     if automatic:
-        coord.settle_auto_refusal(subagent_id="sa-1", claimed_at=claim.record.document["auto_last_at"],
-                                  kind=AutoRefusal.TRANSIENT, attempts=0, note="full", owner_pid=2)
+        coord.settle_auto_refusal(subagent_id="sa-1", kind=AutoRefusal.TRANSIENT, attempts=0,
+                                  note="full", owner_pid=2, claim_token=claim.record.document["auto_claim_token"])
     else:
         coord.hand_back_subagent(subagent_id="sa-1", state=SubagentState.RESUMABLE, promised=True, owner_pid=2)
     route = coord.get_delegation_route(delegation_id=unit)

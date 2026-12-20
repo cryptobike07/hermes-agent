@@ -19,6 +19,13 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
 
 
+@pytest.fixture(autouse=True)
+def _isolate_payload_manifest(monkeypatch):
+    from pm import environments
+
+    monkeypatch.setattr(environments, "_payload_manifest", lambda root: None)
+
+
 def _db_rows(parent):
     with raw_holder(parent.persistence)._read_ctx() as conn:
         return {sid: (state, pinned, {**json.loads(raw), "stop_cause": cause}) for sid, state, pinned, raw, cause in

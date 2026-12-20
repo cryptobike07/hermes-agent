@@ -232,7 +232,7 @@ class SubagentLedger(Protocol):
         """Upsert the row while the stored one equals ``expected`` (None: no row yet); ``created_at`` is kept on update. A cancellation on a manual claim or a running child survives a running write and overrides a resumable outcome (``stopped`` also unpins; see :meth:`supersede_subagents_for_session`). With ``limits``, :meth:`apply_subagent_limits` runs in the same write (a stopped record's write). False when the row moved, with nothing written."""
         ...
 
-    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, now: Optional[float] = None) -> AutoStart:
+    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, claim_token: str, now: Optional[float] = None) -> AutoStart:
         """An automatic run's start record, in one write that first gives the parent its last word: the row ``claimed`` by ``owner_pid`` with ``auto_claim`` set and its parent not superseded proceeds to :meth:`put_subagent`'s compare-and-swap; superseded, it is noted ``superseded`` (debt cleared, claim dropped) and its attempt refunded; a ``stopped`` or ``superseded`` row has its attempt refunded; the cancel reason is ``"<AUTO_RESUME_CANCELLED>: <note>"`` (the row's ``auto_note``, else ``its parent stopped it``); any other row answers ``"<AUTO_RESUME_CANCELLED>: the record moved (<state or gone>)"`` with nothing written. A refund is ``auto_attempts`` minus one (an unset count read as 1), never below 0."""
         ...
 
@@ -254,7 +254,7 @@ class SubagentLedger(Protocol):
         """The parent's continue: while the row is in ``expected_state`` and, when given, its debt is ``expected_promised`` (a missing ``auto_promised`` is false), it becomes ``claimed`` by the owner, ``updated_at`` stamped, its debt cleared (``auto_promised`` false); True when this call moved it."""
         ...
 
-    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState, promised: Optional[bool] = None, owner_pid: Optional[int] = None) -> None:
+    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState, promised: Optional[bool] = None, owner_pid: Optional[int] = None, claim_token: Optional[str] = None) -> None:
         """Return a ``claimed`` row (of ``owner_pid`` when given) no run started to ``state``, ``auto_claim`` and ``auto_cancel`` removed. A cancel recorded during the claim (``auto_cancel``) wins: no debt, and a hand-back to ``resumable`` takes the cancel's state and note instead (unpinned when that is ``stopped``). ``promised``, when given and not overridden, is stored as ``auto_promised``. ``updated_at`` does not move; another row is left alone."""
         ...
 
@@ -276,11 +276,11 @@ class SubagentLedger(Protocol):
         """The automatic claim in one write: a row still ``resumable``, not ``auto_off``, promised, with ``expected_attempts`` attempts and under :data:`AUTO_RESUME_MAX_ATTEMPTS` is checked against its parent (:meth:`subagent_parent_superseded`): superseded, it is noted ``superseded`` and the note returned; else it becomes ``claimed`` by the owner, ``updated_at`` and ``auto_last_at`` now, ``auto_attempts`` one more, ``auto_claim`` the parent, and the claimed row is returned. Any other row: both None, nothing written."""
         ...
 
-    def confirm_auto_start(self, *, subagent_id: str) -> Optional[str]:
+    def confirm_auto_start(self, *, subagent_id: str, owner_pid: int, claim_token: str) -> Optional[str]:
         """Right before dispatch, in one write: None while the row is ``claimed`` by an automatic continue whose parent still wants it; a superseded parent notes the row ``superseded`` (as an unstarted claim) and answers ``"<AUTO_RESUME_CANCELLED>: <note>"``; any other row answers :data:`AUTO_RESUME_CANCELLED`."""
         ...
 
-    def settle_auto_refusal(self, *, subagent_id: str, claimed_at: float, kind: AutoRefusal, attempts: int, note: str, owner_pid: int) -> None:
+    def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal, attempts: int, note: str, owner_pid: int, claim_token: str) -> None:
         """Only the automatic claim by ``owner_pid`` at ``claimed_at`` may settle; cancelled and transient refusals refund only the attempt count on stopped or superseded rows. For a continue refused before anything ran: ``cancelled`` and ``transient`` store ``auto_attempts`` ``attempts`` (``transient`` also ``auto_note``), ``permanent`` stores ``auto_off`` and ``auto_note``; ``auto_claim`` removed; a row ``claimed`` by ``owner_pid`` returns to ``resumable``. ``updated_at`` does not move."""
         ...
 

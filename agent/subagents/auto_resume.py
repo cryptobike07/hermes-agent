@@ -320,21 +320,25 @@ def take_claim(path: Any, sid: str) -> Optional[dict[str, Any]]:
     this process), as the record a release hands back to ``resumable``; None once the parent cancelled it."""
     from agent.subagents.resumable import _row, _write as write
     row = write(path, lambda ledger: _row(ledger, sid))
-    if not row or row.get("state") != "claimed" or not row.get("auto_claim") or row.get("owner_pid") != os.getpid():
+    if not row or row.get("state") != "claimed" or not row.get("auto_claim") or row.get("owner_pid") != os.getpid() or not row.get("auto_claim_token"):
         return None
     return {**row, "state": "resumable"}
 
 
-def confirm_start(path: Any, sid: str) -> Optional[str]:
+def confirm_start(path: Any, sid: str, record: dict[str, Any]) -> Optional[str]:
     """Right before the continued child is dispatched: the eligibility check, in one write. None while the parent
     has not cancelled it (stop, /stop, /new), else the reason, with the row left as the parent's decision put it (or
     moved to ``superseded``). The claim stays cancellable as unstarted until the run records itself: its run-start
     write gives the parent the last word there."""
     from agent.subagents.resumable import _write as write
-    return write(path, lambda ledger: ledger.confirm_auto_start(subagent_id=sid)) if path is not None else CANCELLED
+    token = record.get("auto_claim_token")
+    if not token or path is None:
+        return CANCELLED
+    return write(path, lambda ledger: ledger.confirm_auto_start(
+        subagent_id=sid, owner_pid=os.getpid(), claim_token=token))
 
 
-def _settle_refusal(sid: str, claimed_at: float, attempts: int, error: str) -> None:
+def _settle_refusal(sid: str, attempts: int, error: str, claim_token: str) -> None:
     """A continue refused before anything ran: the claim goes back (unless the parent already moved the row), a
     transient refusal refunds the attempt, any other one (a changed route, a missing transcript) ends automatic
     resumes of this record."""
@@ -347,15 +351,14 @@ def _settle_refusal(sid: str, claimed_at: float, attempts: int, error: str) -> N
         kind = AutoRefusal.TRANSIENT
     else:
         kind = AutoRefusal.PERMANENT
-    from agent.subagents.resumable import _write as write, hand_back_or_queue
-    scope, owner = _db(), os.getpid()
+    from agent.subagents.resumable import hand_back_or_queue
 
     def settle(ledger):
-        ledger.settle_auto_refusal(subagent_id=sid, claimed_at=claimed_at, kind=kind, attempts=attempts,
-                                   note=note, owner_pid=owner)
+        ledger.settle_auto_refusal(subagent_id=sid, kind=kind, attempts=attempts, note=note,
+                                   owner_pid=os.getpid(), claim_token=claim_token)
         return True
 
-    hand_back_or_queue(lambda: write(scope, settle) is True)
+    hand_back_or_queue(lambda: _write(settle) is True)
 
 
 def _resume(record: dict[str, Any], unit: dict[str, Any], start: Callable[..., Optional[str]]) -> Optional[str]:
@@ -372,7 +375,7 @@ def _resume(record: dict[str, Any], unit: dict[str, Any], start: Callable[..., O
         logger.warning("automatic resume of subagent %s failed", sid, exc_info=True)
         error = f"{type(exc).__name__}: {exc}"
     if error:
-        _settle_refusal(sid, claimed["auto_last_at"], attempts, error)
+        _settle_refusal(sid, attempts, error, str(claimed.get("auto_claim_token") or ""))
         logger.info("automatic resume of subagent %s refused: %s", sid, error)
         return None
     # Dispatched: the run-start write may still find the parent cancelled it (the child then never runs).

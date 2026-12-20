@@ -216,7 +216,7 @@ def _start(
         if run_origin == "auto":  # the last word is the parent's: a stop, /stop, /new or replacement since the claim
             from agent.subagents.auto_resume import confirm_start
             from agent.subagents.resumable import _db_path_for
-            if cancelled := confirm_start(_db_path_for(parent_agent), sid):
+            if cancelled := confirm_start(_db_path_for(parent_agent), sid, record):
                 from agent.subagents.child_run import _close_child, _detach_child
                 children[0][2]._delegate_claim = None
                 _detach_child(parent_agent, children[0][2])
