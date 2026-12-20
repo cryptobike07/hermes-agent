@@ -30,6 +30,9 @@ def _set_row(parent, sid, **cols):
 
 def test_a_resumable_outcome_without_a_durable_record_is_pruned_as_before(tmp_path, monkeypatch):
     """No record (its write failed): nothing pins the tree, so the stop prunes it as main did."""
+    from pm import environments
+    monkeypatch.setattr(environments, "_payload_manifest", lambda root: None)
+
     from hermes_constants import get_hermes_home
     from agent.subagents.spawn import delegate_task
     from tools.terminal_tool import get_session_cwd, record_session_cwd

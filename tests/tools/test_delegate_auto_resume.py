@@ -84,7 +84,10 @@ def _scheduler(parent, dispatched):
     return start
 
 
-def test_a_child_that_keeps_hitting_the_limit_is_resumed_at_most_twice_and_says_why(tmp_path):
+def test_a_child_that_keeps_hitting_the_limit_is_resumed_at_most_twice_and_says_why(tmp_path, monkeypatch):
+    from pm import environments
+    monkeypatch.setattr(environments, "_payload_manifest", lambda root: None)
+
     from agent.subagents.spawn import delegate_task
     from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
     from tools.terminal_tool import record_session_cwd
