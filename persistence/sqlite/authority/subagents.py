@@ -17,6 +17,8 @@ import json
 import logging
 import sqlite3
 import time
+
+from uuid import uuid4
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Literal, Optional, TypeVar, cast
 
@@ -42,7 +44,7 @@ logger = logging.getLogger("agent.subagents.spawn")
 _COLUMNS = ("subagent_id, state, pinned, stop_cause, owner_pid, owner_started_at, record_json, created_at, updated_at, "
             "expires_at")
 # A written run record never carries the columns or the marks of a claim no run has started yet.
-_RUN_ONLY = ("state", "stop_cause", "auto_claim", "auto_cancel")
+_RUN_ONLY = ("state", "stop_cause", "auto_claim", "auto_cancel", "auto_claim_token")
 _CANCEL_STATES = (SubagentState.SUPERSEDED, SubagentState.STOPPED)
 
 # A promised record no give-up failure was delivered for: its parent is owed exactly one report.
@@ -127,7 +129,7 @@ def _cancel_manual_claim(conn, sid: str, *, state: SubagentState, note: str, now
     ran: the decision rides on the row (``$.auto_cancel``) for the hand-back."""
     return conn.execute("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.auto_cancel', "
                         "json_object('state', ?, 'note', ?)), updated_at=? WHERE subagent_id=? AND state='claimed' "
-                        "AND json_extract(record_json, '$.auto_claim') IS NULL",
+                        "AND json_extract(record_json, '$.auto_claim') IS NULL AND json_extract(record_json, '$.auto_claim_token') IS NULL",
                         (SubagentState(state).value, note, now, sid)).rowcount == 1
 
 
@@ -145,17 +147,24 @@ def _superseded_reason(conn, parent_sid: str) -> Optional[str]:
 
 
 def _unstarted_auto_claim(record: SubagentRecord) -> bool:
-    return record.state == SubagentState.CLAIMED and bool(record.document.get("auto_claim"))
+    return (record.state == SubagentState.CLAIMED and bool(record.document.get("auto_claim"))
+        and bool(record.document.get("auto_claim_token")))
 
 
 def _attempts(record: SubagentRecord) -> int:
     return int(cast(Any, record.document.get("auto_attempts")) or 0)
 
 
-def _refund(conn, sid: str) -> None:
-    conn.execute("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.auto_attempts', "
-                 "MAX(COALESCE(json_extract(record_json, '$.auto_attempts'), 1) - 1, 0)) WHERE subagent_id=?", (sid,))
+def _refund(conn, sid: str, *, owner_pid: int, claim_token: str) -> bool:
 
+    return conn.execute(
+        "UPDATE resumable_subagents SET record_json=json_remove("
+        "json_set(record_json, '$.auto_attempts', "
+        "MAX(COALESCE(json_extract(record_json, '$.auto_attempts'), 1) - 1, 0)), "
+        "'$.auto_claim_token') WHERE subagent_id=? AND owner_pid=? "
+        "AND json_extract(record_json, '$.auto_claim_token')=?",
+        (sid, owner_pid, claim_token),
+    ).rowcount == 1
 
 def _insert_completion(conn, completion: GaveUpCompletion, now: float) -> None:
     """The give-up's failed completion on its own ledger row, pending, never replacing a row."""
@@ -312,29 +321,47 @@ class SubagentLedgerVerbs:
             return True
         return bool(self._subagent_write(_do, False))
 
-    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord,
-                               owner_pid: int, now: Optional[float] = None) -> AutoStart:
-        """The run-start write of a run the scheduler started gives the parent its last word first: the parent's
-        decision stays on the row and the attempt is refunded."""
+    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite,
+                               expected: SubagentRecord, owner_pid: int, claim_token: str,
+                               now: Optional[float] = None) -> AutoStart:
+        """Start only while this exact automatic claim is still owned by the caller."""
         at = _at(now)
+
         def _do(conn):
             row = _row(conn, subagent_id)
-            if row is not None and _unstarted_auto_claim(row) and row.owner_pid == owner_pid:
+            state = row.state.value if row is not None else "gone"
+            if row is None or row.owner_pid != owner_pid:
+                return AutoStart(
+                    written=False,
+                    cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved ({state})",
+                )
+            if row.document.get("auto_claim_token") != claim_token:
+                return AutoStart(
+                    written=False,
+                    cancelled=f"{AUTO_RESUME_CANCELLED}: the claim is no longer owned",
+                )
+
+            if _unstarted_auto_claim(row):
                 reason = _superseded_reason(conn, str(row.document["auto_claim"]))
                 if not reason:
                     if row != expected:
                         return AutoStart(written=False, cancelled=None)
                     _upsert(conn, subagent_id, write, at)
                     return AutoStart(written=True, cancelled=None)
-                _note(conn, subagent_id, state=SubagentState.SUPERSEDED, note=reason, now=at, from_states=(),
-                      unstarted_claim=True)
-            elif row is not None and row.state in (SubagentState.STOPPED, SubagentState.SUPERSEDED):
+                _note(conn, subagent_id, state=SubagentState.SUPERSEDED, note=reason,
+                      now=at, from_states=(), unstarted_claim=True)
+            elif row.state in (SubagentState.STOPPED, SubagentState.SUPERSEDED):
                 reason = row.document.get("auto_note") or "its parent stopped it"
             else:
-                return AutoStart(written=False, cancelled=(
-                    f"{AUTO_RESUME_CANCELLED}: the record moved ({row.state.value if row else 'gone'})"))
-            _refund(conn, subagent_id)
+                return AutoStart(
+                    written=False,
+                    cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved ({row.state.value})",
+                )
+
+            if not _refund(conn, subagent_id, owner_pid=owner_pid, claim_token=claim_token):
+                return AutoStart(written=False, cancelled=None)
             return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: {reason}")
+
         return self._subagent_write(_do, AutoStart(written=False, cancelled=None))
 
     def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue],
@@ -369,33 +396,67 @@ class SubagentLedgerVerbs:
             f"record_json=json_set(record_json, {CANCEL_DEBT}) WHERE subagent_id=? AND state=?",
             (owner_pid, owner_started_at, at, subagent_id, SubagentState(expected_state).value)).rowcount, 0) == 1
 
-    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState, promised: Optional[bool] = None,
-                           owner_pid: Optional[int] = None) -> None:
-        """A stop that landed during the claim (``$.auto_cancel``) wins over handing a promise back."""
+    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState,
+                           promised: Optional[bool] = None, owner_pid: Optional[int] = None,
+                           claim_token: Optional[str] = None) -> None:
+        """Hand back only the claim still owned by this caller."""
         def _do(conn):
+            row = _row(conn, subagent_id)
+            if row is None or row.state != SubagentState.CLAIMED:
+                return
+
+            automatic = bool(row.document.get("auto_claim") or row.document.get("auto_claim_token"))
+            if automatic:
+                if (owner_pid is None or claim_token is None
+                        or row.owner_pid != owner_pid
+                        or row.document.get("auto_claim_token") != claim_token):
+                    return
+            elif owner_pid is not None and row.owner_pid != owner_pid:
+                return
+
             target = SubagentState(state).value
             hand_promised = promised
-            mine, where = (" AND owner_pid=?", (subagent_id, owner_pid)) if owner_pid is not None else ("", (subagent_id,))
-            got = conn.execute("SELECT json_extract(record_json, '$.auto_cancel.state'), json_extract(record_json, "
-                               f"'$.auto_cancel.note') FROM resumable_subagents WHERE subagent_id=? AND state='claimed'{mine}",
-                               where).fetchone()
+            record_json, params, unpin = "record_json", [], ""
+
+            got = conn.execute(
+                "SELECT json_extract(record_json, '$.auto_cancel.state'), "
+                "json_extract(record_json, '$.auto_cancel.note') "
+                "FROM resumable_subagents WHERE subagent_id=? AND state='claimed'",
+                (subagent_id,),
+            ).fetchone()
             if got is None:
                 return
-            record_json, params, unpin = "record_json", [], ""
-            if got[0]:  # the parent cancelled it during the claim: no automatic resume, no report
+
+            if got[0]:
                 hand_promised = False
                 if target == "resumable":
-                    target, record_json, params = got[0], "json_set(record_json, '$.auto_note', ?)", [got[1]]
+                    target = got[0]
+                    record_json, params = "json_set(record_json, '$.auto_note', ?)", [got[1]]
                     unpin = ", pinned=0" if target == "stopped" else ""
-            if hand_promised is not None:
-                record_json, params = (f"json_set({record_json}, '$.auto_promised', json(?))",
-                                       [*params, json.dumps(bool(hand_promised))])
-            conn.execute(f"UPDATE resumable_subagents SET record_json=json_remove({record_json}, '$.auto_claim', "
-                         f"'$.auto_cancel'), state=?{unpin} WHERE subagent_id=? AND state='claimed'{mine}",
-                         (*params, target, *where))
-        self._subagent_write(_do)
 
-    # ── automatic resume ─────────────────────────────────────────────────
+            if hand_promised is not None:
+                record_json, params = (
+                    f"json_set({record_json}, '$.auto_promised', json(?))",
+                    [*params, json.dumps(bool(hand_promised))],
+                )
+
+            remove = "'$.auto_claim', '$.auto_cancel', '$.auto_claim_token'"
+            where = "subagent_id=? AND state='claimed'"
+            values = [*params, target, subagent_id]
+            if automatic:
+                where += " AND owner_pid=? AND json_extract(record_json, '$.auto_claim_token')=?"
+                values.extend((owner_pid, claim_token))
+            elif owner_pid is not None:
+                where += " AND owner_pid=?"
+                values.append(owner_pid)
+
+            conn.execute(
+                f"UPDATE resumable_subagents SET record_json=json_remove({record_json}, {remove}), "
+                f"state=?{unpin} WHERE {where}",
+                values,
+            )
+
+        self._subagent_write(_do)
 
     def note_subagent(self, *, subagent_id: str, note: str, state: Optional[SubagentState] = None,
                       from_states: Sequence[SubagentState] = (SubagentState.RESUMABLE,), unpin: bool = False,
@@ -416,12 +477,13 @@ class SubagentLedgerVerbs:
         return bool(self._subagent_write(
             lambda conn: _cancel_manual_claim(conn, subagent_id, state=state, note=note, now=at), False))
 
-    def claim_auto_resume(self, *, subagent_id: str, expected_attempts: int, parent_session_id: SessionId,
-                          owner_pid: int, owner_started_at: Optional[int], now: Optional[float] = None) -> AutoResumeClaim:
-        """ONE write re-reads the row, re-runs supersession on that connection and, only while it is still
-        ``resumable``, unsuperseded, uncancelled and under the cap, claims it and spends the attempt before it runs."""
+    def claim_auto_resume(self, *, subagent_id: str, expected_attempts: int,
+                          parent_session_id: SessionId, owner_pid: int,
+                          owner_started_at: Optional[int], now: Optional[float] = None) -> AutoResumeClaim:
+        """Atomically spend an attempt and issue a unique durable claim token."""
         at = _at(now)
         parent_sid = str(parent_session_id)
+
         def _do(conn):
             row = _row(conn, subagent_id)
             if (row is None or row.state != SubagentState.RESUMABLE or row.document.get("auto_off")
@@ -429,41 +491,84 @@ class SubagentLedgerVerbs:
                     or _attempts(row) != expected_attempts
                     or expected_attempts >= AUTO_RESUME_MAX_ATTEMPTS):
                 return AutoResumeClaim(record=None, superseded=None)
+
             if reason := _superseded_reason(conn, parent_sid):
                 _note(conn, subagent_id, state=SubagentState.SUPERSEDED, note=reason, now=at)
                 return AutoResumeClaim(record=None, superseded=reason)
-            conn.execute(
+
+            token = str(uuid4())
+            changed = conn.execute(
                 "UPDATE resumable_subagents SET state='claimed', owner_pid=?, owner_started_at=?, updated_at=?, "
-                "record_json=json_set(record_json, '$.auto_attempts', ?, '$.auto_last_at', ?, '$.auto_claim', ?) "
-                "WHERE subagent_id=? AND state='resumable'",
-                (owner_pid, owner_started_at, at, expected_attempts + 1, at, parent_sid, subagent_id))
+                "record_json=json_set(record_json, '$.auto_attempts', ?, '$.auto_last_at', ?, "
+                "'$.auto_claim', ?, '$.auto_claim_token', ?) "
+                "WHERE subagent_id=? AND state='resumable' "
+                "AND COALESCE(json_extract(record_json, '$.auto_attempts'), 0)=?",
+                (owner_pid, owner_started_at, at, expected_attempts + 1, at,
+                 parent_sid, token, subagent_id, expected_attempts),
+            ).rowcount
+            if changed != 1:
+                return AutoResumeClaim(record=None, superseded=None)
+
             return AutoResumeClaim(record=_row(conn, subagent_id), superseded=None)
+
         return self._subagent_write(_do, AutoResumeClaim(record=None, superseded=None))
 
-    def confirm_auto_start(self, *, subagent_id: str) -> Optional[str]:
+    def confirm_auto_start(self, *, subagent_id: str, owner_pid: int,
+                           claim_token: str) -> Optional[str]:
         def _do(conn):
             row = _row(conn, subagent_id)
-            if row is None or not _unstarted_auto_claim(row):
+            if (row is None or row.owner_pid != owner_pid
+                    or row.document.get("auto_claim_token") != claim_token
+                    or not _unstarted_auto_claim(row)):
                 return AUTO_RESUME_CANCELLED
+
             if reason := _superseded_reason(conn, str(row.document["auto_claim"])):
-                _note(conn, subagent_id, state=SubagentState.SUPERSEDED, note=reason, now=time.time(), from_states=(),
-                      unstarted_claim=True)
+                _note(conn, subagent_id, state=SubagentState.SUPERSEDED, note=reason,
+                      now=time.time(), from_states=(), unstarted_claim=True)
                 return f"{AUTO_RESUME_CANCELLED}: {reason}"
             return None
+
         return self._subagent_write(_do, AUTO_RESUME_CANCELLED)
 
-    def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal, attempts: int, note: str,
-                            owner_pid: int) -> None:
-        if kind == AutoRefusal.CANCELLED:  # the parent's decision already wrote the row: only the attempt is refunded
-            sql, params = "json_set(record_json, '$.auto_attempts', ?)", (attempts,)
-        elif kind == AutoRefusal.TRANSIENT:
-            sql, params = "json_set(record_json, '$.auto_attempts', ?, '$.auto_note', ?)", (attempts, note)
-        else:
-            sql, params = "json_set(record_json, '$.auto_off', ?, '$.auto_note', ?)", (note, note)
-        self._subagent_write(lambda conn: conn.execute(
-            f"UPDATE resumable_subagents SET record_json=json_remove({sql}, '$.auto_claim'), "
-            "state=CASE WHEN state='claimed' AND owner_pid=? THEN 'resumable' ELSE state END WHERE subagent_id=?",
-            (*params, owner_pid, subagent_id)))
+    def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal, attempts: int,
+                            note: str, owner_pid: int, claim_token: str) -> None:
+        def _do(conn):
+            row = _row(conn, subagent_id)
+            if (row is None or row.owner_pid != owner_pid
+                    or row.document.get("auto_claim_token") != claim_token):
+                return
+
+            if kind == AutoRefusal.CANCELLED:
+                if row.state not in (SubagentState.STOPPED, SubagentState.SUPERSEDED):
+                    return
+                conn.execute(
+                    "UPDATE resumable_subagents SET record_json=json_remove("
+                    "json_set(record_json, '$.auto_attempts', ?), '$.auto_claim_token') "
+                    "WHERE subagent_id=? AND owner_pid=? "
+                    "AND json_extract(record_json, '$.auto_claim_token')=?",
+                    (attempts, subagent_id, owner_pid, claim_token),
+                )
+                return
+
+            if row.state != SubagentState.CLAIMED or not row.document.get("auto_claim"):
+                return
+
+            if kind == AutoRefusal.TRANSIENT:
+                record_json = "json_set(record_json, '$.auto_attempts', ?, '$.auto_note', ?)"
+                params = (attempts, note)
+            else:
+                record_json = "json_set(record_json, '$.auto_off', ?, '$.auto_note', ?)"
+                params = (note, note)
+
+            conn.execute(
+                f"UPDATE resumable_subagents SET record_json=json_remove("
+                f"{record_json}, '$.auto_claim', '$.auto_cancel', '$.auto_claim_token'), "
+                "state='resumable' WHERE subagent_id=? AND state='claimed' AND owner_pid=? "
+                "AND json_extract(record_json, '$.auto_claim_token')=?",
+                (*params, subagent_id, owner_pid, claim_token),
+            )
+
+        self._subagent_write(_do)
 
     def give_up_auto_resume(self, *, subagent_id: str, reason: str, completion: Optional[GaveUpCompletion],
                             now: Optional[float] = None) -> GiveUpOutcome:

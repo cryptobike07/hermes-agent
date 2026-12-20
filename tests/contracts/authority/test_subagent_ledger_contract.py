@@ -342,21 +342,22 @@ def _auto_claimed(store, parent="p-1", **document):
 
 def test_confirm_auto_start(store):
     coord = store.coordination
-    _auto_claimed(store)
+    claimed = _auto_claimed(store)
+    token = claimed.document["auto_claim_token"]
     # CONTRACT: None while the claim stands and the parent wants it.
-    assert coord.confirm_auto_start(subagent_id="sa-1") is None
+    assert coord.confirm_auto_start(subagent_id="sa-1", owner_pid=PID, claim_token=token) is None
     store.sessions.end(SessionId("p-1"), "deleted")
-    assert coord.confirm_auto_start(subagent_id="sa-1") == f"{AUTO_RESUME_CANCELLED}: its parent session ended (deleted)"
+    assert coord.confirm_auto_start(subagent_id="sa-1", owner_pid=PID, claim_token=token) == f"{AUTO_RESUME_CANCELLED}: its parent session ended (deleted)"
     assert coord.get_subagent(subagent_id="sa-1").state is S.SUPERSEDED
-    assert coord.confirm_auto_start(subagent_id="sa-1") == AUTO_RESUME_CANCELLED
-    assert coord.confirm_auto_start(subagent_id="none") == AUTO_RESUME_CANCELLED
+    assert coord.confirm_auto_start(subagent_id="sa-1", owner_pid=PID, claim_token=token) == AUTO_RESUME_CANCELLED
+    assert coord.confirm_auto_start(subagent_id="none", owner_pid=PID, claim_token=token) == AUTO_RESUME_CANCELLED
 
 
 def test_auto_start_writes_the_run_record_while_the_claim_stands(store):
     coord = store.coordination
     claimed = _auto_claimed(store)
     run = write(S.RUNNING, expires_at=T0 + 100, auto_attempts=1, cwd="/w")
-    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=run, expected=claimed, owner_pid=PID, now=T0 + 2)
+    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=run, expected=claimed, owner_pid=PID, claim_token=claimed.document["auto_claim_token"], now=T0 + 2)
     # CONTRACT: written as running; the claim marks are dropped by the write.
     assert (outcome.written, outcome.cancelled) == (True, None)
     row = coord.get_subagent(subagent_id="sa-1")
@@ -367,7 +368,7 @@ def test_auto_start_lets_the_parent_cancel_and_refunds_the_attempt(store):
     coord = store.coordination
     claimed = _auto_claimed(store)
     store.sessions.end(SessionId("p-1"), "deleted")
-    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=PID, now=T0 + 2)
+    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=PID, claim_token=claimed.document["auto_claim_token"], now=T0 + 2)
     # CONTRACT: superseded in the same write, the attempt refunded, no run record.
     assert (outcome.written, outcome.cancelled) == (False, f"{AUTO_RESUME_CANCELLED}: its parent session ended (deleted)")
     row = coord.get_subagent(subagent_id="sa-1")
@@ -378,38 +379,101 @@ def test_auto_start_on_a_stopped_or_foreign_row(store):
     coord = store.coordination
     claimed = _auto_claimed(store)
     # CONTRACT: a claim another process holds is a moved record, with nothing written.
-    assert coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=1, now=T0 + 2) == AutoStart(
+    assert coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=1, claim_token=claimed.document["auto_claim_token"], now=T0 + 2) == AutoStart(
         written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved (claimed)")
     assert coord.get_subagent(subagent_id="sa-1") == claimed
     assert coord.note_subagent(subagent_id="sa-1", note="dismissed by its parent", state=S.STOPPED, from_states=(), unstarted_claim=True, now=T0 + 3)
-    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=PID, now=T0 + 4)
+    outcome = coord.start_auto_resumed_run(subagent_id="sa-1", write=write(S.RUNNING), expected=claimed, owner_pid=PID, claim_token=claimed.document["auto_claim_token"], now=T0 + 4)
     # CONTRACT: a stopped row answers with its note and has its attempt refunded.
     assert outcome.cancelled == f"{AUTO_RESUME_CANCELLED}: dismissed by its parent"
     assert doc(coord)["auto_attempts"] == 0
-    missing = coord.start_auto_resumed_run(subagent_id="none", write=write(S.RUNNING), expected=claimed, owner_pid=PID)
+    missing = coord.start_auto_resumed_run(subagent_id="none", write=write(S.RUNNING), expected=claimed, owner_pid=PID, claim_token=claimed.document["auto_claim_token"])
     assert missing.cancelled == f"{AUTO_RESUME_CANCELLED}: the record moved (gone)"
 
 
 @pytest.mark.parametrize(("kind", "expected"), [
-    (AutoRefusal.CANCELLED, {"auto_attempts": 0}),
     (AutoRefusal.TRANSIENT, {"auto_attempts": 0, "auto_note": "automatic continue refused: busy"}),
     (AutoRefusal.PERMANENT, {"auto_attempts": 1, "auto_off": "automatic continue refused: busy", "auto_note": "automatic continue refused: busy"}),
 ])
 def test_settle_refusal(store, kind, expected):
     coord = store.coordination
-    _auto_claimed(store)
-    coord.settle_auto_refusal(subagent_id="sa-1", kind=kind, attempts=0, note="automatic continue refused: busy", owner_pid=PID)
+    claimed = _auto_claimed(store)
+    coord.settle_auto_refusal(
+        subagent_id="sa-1", kind=kind, attempts=0,
+        note="automatic continue refused: busy", owner_pid=PID,
+        claim_token=claimed.document["auto_claim_token"],
+    )
     row = coord.get_subagent(subagent_id="sa-1")
-    # CONTRACT: the claim returns to resumable and the refusal's fields land; updated_at unchanged.
+    # CONTRACT: transient/permanent refusal returns the claim to resumable.
     assert (row.state, row.updated_at, "auto_claim" in row.document) == (S.RESUMABLE, T0 + 1, False)
+    assert "auto_claim_token" not in row.document
     assert {k: row.document.get(k) for k in expected} == expected
+
+
+def test_settle_cancelled_refusal_preserves_terminal_state(store):
+    coord = store.coordination
+    claimed = _auto_claimed(store)
+    assert coord.note_subagent(
+        subagent_id="sa-1", note="dismissed by parent",
+        state=S.STOPPED, from_states=(), unstarted_claim=True,
+        now=T0 + 2,
+    )
+    coord.settle_auto_refusal(
+        subagent_id="sa-1", kind=AutoRefusal.CANCELLED,
+        attempts=0, note="cancelled", owner_pid=PID,
+        claim_token=claimed.document["auto_claim_token"],
+    )
+    row = coord.get_subagent(subagent_id="sa-1")
+    # CONTRACT: cancellation settles the exact claim without reviving a stopped row.
+    assert row.state is S.STOPPED
+    assert row.document.get("auto_note") == "dismissed by parent"
+    assert row.document.get("auto_attempts") == 0
+    assert "auto_claim_token" not in row.document
 
 
 def test_settle_refusal_leaves_another_owners_state(store):
     coord = store.coordination
-    _auto_claimed(store)
-    coord.settle_auto_refusal(subagent_id="sa-1", kind=AutoRefusal.CANCELLED, attempts=0, note="n", owner_pid=1)
+    claimed = _auto_claimed(store)
+    coord.settle_auto_refusal(subagent_id="sa-1", kind=AutoRefusal.CANCELLED, attempts=0, note="n", owner_pid=1, claim_token=claimed.document["auto_claim_token"])
     assert coord.get_subagent(subagent_id="sa-1").state is S.CLAIMED
+
+
+def test_stale_same_pid_claim_token_cannot_mutate_newer_claim(store):
+    coord = store.coordination
+    first = _auto_claimed(store)
+    old_token = first.document["auto_claim_token"]
+
+    # Return the first claim to resumable, then reclaim it under the same PID.
+    coord.settle_auto_refusal(
+        subagent_id="sa-1", kind=AutoRefusal.TRANSIENT, attempts=0,
+        note="first attempt refused", owner_pid=PID, claim_token=old_token,
+    )
+    second = coord.claim_auto_resume(
+        subagent_id="sa-1", expected_attempts=0,
+        parent_session_id=SessionId("p-1"), owner_pid=PID,
+        owner_started_at=BIRTH, now=T0 + 3,
+    )
+    assert second.record is not None
+    new_token = second.record.document["auto_claim_token"]
+    assert new_token != old_token
+
+    # A delayed operation from the first claim must not alter the second.
+    coord.settle_auto_refusal(
+        subagent_id="sa-1", kind=AutoRefusal.TRANSIENT, attempts=0,
+        note="stale settlement", owner_pid=PID, claim_token=old_token,
+    )
+    coord.hand_back_subagent(
+        subagent_id="sa-1", state=S.RESUMABLE, promised=False,
+        owner_pid=PID, claim_token=old_token,
+    )
+
+    row = coord.get_subagent(subagent_id="sa-1")
+    assert row.state is S.CLAIMED
+    assert row.owner_pid == PID
+    assert row.document["auto_claim_token"] == new_token
+    assert row.document["auto_claim"] == "p-1"
+    assert row.document["auto_attempts"] == 1
+    assert row.document["auto_promised"] is True
 
 
 def _route_completion(coord, unit="u-1", sid="sa-1"):

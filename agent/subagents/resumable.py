@@ -139,7 +139,7 @@ def _subagent_write(record: dict[str, Any], *, state: str, pinned: bool, expires
                     stop_cause: Optional[str] = None):
     from persistence.authority.subagents import SubagentState, SubagentWrite
     # ``auto_claim`` / ``auto_cancel`` mark only a claim no run has started yet: a written run record never carries them.
-    record = {k: v for k, v in record.items() if k not in ("state", "stop_cause", "auto_claim", "auto_cancel")}
+    record = {k: v for k, v in record.items() if k not in ("state", "stop_cause", "auto_claim", "auto_cancel", "auto_claim_token")}
     document = json.loads(json.dumps(record, ensure_ascii=False, default=str))
     return SubagentWrite(state=SubagentState(state), pinned=pinned, stop_cause=stop_cause,
                          owner_pid=record.get("owner_pid"), owner_started_at=record.get("owner_started_at"),
@@ -290,6 +290,8 @@ def record_start(run: Any) -> None:
     # Who started this run: a parent's spawn, a parent's continue (no automatic resume after it), the scheduler.
     origin = getattr(child, "_delegate_run_origin", None)
     origin = origin if origin in ("continue", "auto") else "spawn"
+    claim = getattr(child, "_delegate_claim", None)
+    claim_token = claim[3] if isinstance(claim, tuple) and len(claim) > 3 else None
     auto = {"auto_attempts": int(earlier.get("auto_attempts") or 0), "auto_off": earlier.get("auto_off")
             or ("the parent continued it itself" if origin == "continue" else None),
             # The automatic-resume deadline counts from the FIRST stop, across every resumed run.
@@ -327,8 +329,11 @@ def record_start(run: Any) -> None:
                 from agent.subagents.auto_resume import CANCELLED
                 if stored is None:
                     return f"{CANCELLED}: the record moved (gone)"
-                started = ledger.start_auto_resumed_run(subagent_id=sid, write=_subagent_write(record, **columns),
-                                                        expected=stored, owner_pid=os.getpid())
+                if not claim_token:
+                    return f"{CANCELLED}: the automatic claim token is missing"
+                started = ledger.start_auto_resumed_run(
+                    subagent_id=sid, write=_subagent_write(record, **columns),
+                    expected=stored, owner_pid=os.getpid(), claim_token=claim_token)
                 if started.cancelled:
                     return started.cancelled
                 if started.written:
@@ -643,23 +648,25 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     return (record, None) if claimed is True else (None, f"Subagent '{sid}' is already being continued.")
 
 
-def _hand_back(ledger, sid: str, state: str, *, promised: Optional[bool] = None, owner_pid: Optional[int] = None) -> None:
+def _hand_back(ledger, sid: str, state: str, *, promised: Optional[bool] = None, owner_pid: Optional[int] = None, claim_token: Optional[str] = None) -> None:
     """Return a claimed record no run started to *state* (with *promised* as its debt when given), in one write:
     a stop that landed during the claim (``$.auto_cancel``) wins over handing a promise back."""
     from persistence.authority.subagents import SubagentState
-    ledger.hand_back_subagent(subagent_id=sid, state=SubagentState(state), promised=promised, owner_pid=owner_pid)
+    ledger.hand_back_subagent(subagent_id=sid, state=SubagentState(state), promised=promised, owner_pid=owner_pid, claim_token=claim_token)
 
 
 def release(parent_agent: Any, sid: str, record: dict[str, Any]) -> None:
     """Hand a claimed record back (the continue was refused before anything ran), with the debt it had."""
-    _write(_db_path_for(parent_agent), lambda ledger: _hand_back(ledger, sid, record["state"],
-                                                                 promised=bool(record.get("auto_promised"))))
+    token = record.get("auto_claim_token")
+    _write(_db_path_for(parent_agent), lambda ledger: _hand_back(
+        ledger, sid, record["state"], promised=bool(record.get("auto_promised")),
+        owner_pid=os.getpid() if token else None, claim_token=token))
 
 
 def hold_claim(child: Any, parent_agent: Any, sid: str, record: dict[str, Any]) -> None:
     """The continued child carries its claim until its run records itself (``record_start``), so a run that fails
     before that hands the row back (``release_unstarted``) instead of leaving it ``claimed`` by a live process."""
-    child._delegate_claim = (_db_path_for(parent_agent), sid, record["state"])
+    child._delegate_claim = (_db_path_for(parent_agent), sid, record["state"], record.get("auto_claim_token"))
 
 
 def release_unstarted(child: Any) -> bool:
@@ -669,12 +676,13 @@ def release_unstarted(child: Any) -> bool:
     durable = getattr(child, "_delegate_durable", None)
     if not isinstance(claim, tuple) or (isinstance(durable, dict) and durable.get("pending") is None):
         return True
-    path, sid, state = claim
+    path, sid, state, *claim_tail = claim
+    claim_token = claim_tail[0] if claim_tail else None
     # A stop that reached this registered child before it ran (an automatic run failing closed) is the parent's
     # decision: the row ends ``stopped``, never handed back for the scheduler to resume.
     stopped = (getattr(child, "_delegate_run_origin", None) == "auto"
                and getattr(child, "_delegate_stop_requested", False) is True)
-    pending = (path, sid, "stopped" if stopped else state, False if stopped else None)
+    pending = (path, sid, "stopped" if stopped else state, False if stopped else None, claim_token)
     committed = _hand_back_pending(pending)
     if not committed:  # the store is busy: the queue owns the claim now, and the scheduler's tick retries it
         with _PENDING_HAND_BACKS_LOCK:
@@ -685,14 +693,16 @@ def release_unstarted(child: Any) -> bool:
 
 # Hand-backs whose write failed (``release_unstarted``): a row left ``claimed`` by this live process is invisible to
 # the scheduler and to boot recovery, so a promised child would never report while the process lives.
-_PENDING_HAND_BACKS: list[tuple[Optional[Path], str, str, Optional[bool]]] = []
+_PENDING_HAND_BACKS: list[tuple[Optional[Path], str, str, Optional[bool], Optional[str]]] = []
 _PENDING_HAND_BACKS_LOCK = threading.Lock()
 
 
-def _hand_back_pending(pending: tuple[Optional[Path], str, str, Optional[bool]]) -> bool:
+def _hand_back_pending(pending: tuple[Optional[Path], str, str, Optional[bool], Optional[str]]) -> bool:
     """One hand-back attempt; True once it committed (a row no longer ``claimed`` by this process counts)."""
-    path, sid, state, promised = pending
-    return _write(path, lambda ledger: (_hand_back(ledger, sid, state, promised=promised, owner_pid=os.getpid()),
+    path, sid, state, promised, claim_token = pending
+    return _write(path, lambda ledger: (_hand_back(
+        ledger, sid, state, promised=promised, owner_pid=os.getpid(),
+        claim_token=claim_token),
                                         True)[1]) is True
 
 

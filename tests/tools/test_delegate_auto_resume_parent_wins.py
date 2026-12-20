@@ -8,7 +8,10 @@ from tests.tools.test_delegate_continue import _parent, _ScriptedModel
 from tests.tools.test_delegate_resumable import _db_rows
 
 @pytest.mark.parametrize('action', ['stop_child', 'stop_session', 'new_spawn'])
-def test_parent_action_after_scheduler_verdict(tmp_path, action):
+def test_parent_action_after_scheduler_verdict(tmp_path, action, monkeypatch):
+    from pm import environments
+    monkeypatch.setattr(environments, "_payload_manifest", lambda root: None)
+
     from agent.subagents.spawn import delegate_task
     from agent.subagents.auto_resume import tick, supersede_for_session
     from tools.terminal_tool import record_session_cwd
@@ -102,8 +105,8 @@ def test_a_stop_after_the_last_pre_dispatch_check_still_wins(tmp_path, action):
     sid, _first = _limited_child(tmp_path, parent)
     real = ar.confirm_start
 
-    def confirm_then_parent_acts(path, s):
-        out = real(path, s)
+    def confirm_then_parent_acts(path, s, record):
+        out = real(path, s, record)
         if action == 'slash_stop':
             interrupt_for_session(parent_session_id=parent.session_id, reason='stop_command')
         else:
@@ -179,8 +182,8 @@ def test_a_cancelled_automatic_run_never_hands_back_the_parents_own_continue(tmp
     sid, _first = _limited_child(tmp_path, parent)
     real = ar.confirm_start
 
-    def confirm_then_parent_takes_it(path, s):
-        out = real(path, s)
+    def confirm_then_parent_takes_it(path, s, record):
+        out = real(path, s, record)
         assert json.loads(delegate_task(action='stop', subagent_id=s, parent_agent=parent))['status'] == 'dismissed'
         assert claim(parent, s)[0] is not None  # the parent's own continue holds the row now
         return out

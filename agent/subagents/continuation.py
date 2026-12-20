@@ -142,8 +142,9 @@ def _claim(sid: str, parent_agent: Any, auto: bool = False,
     if spec is None and record is not None:
         spec, err = _durable_spec(sid, record, parent_agent)
         if spec is None:
-            from agent.subagents.resumable import release
-            release(parent_agent, sid, record)
+            if not auto:
+                from agent.subagents.resumable import release
+                release(parent_agent, sid, record)
             return None, None, err
     return (spec, record, None) if spec else (None, None, err)
 
@@ -213,7 +214,7 @@ def _start(
         if run_origin == "auto":  # the last word is the parent's: a stop, /stop, /new or replacement since the claim
             from agent.subagents.auto_resume import confirm_start
             from agent.subagents.resumable import _db_path_for
-            if cancelled := confirm_start(_db_path_for(parent_agent), sid):
+            if cancelled := confirm_start(_db_path_for(parent_agent), sid, record):
                 from agent.subagents.child_run import _close_child, _detach_child
                 children[0][2]._delegate_claim = None
                 _detach_child(parent_agent, children[0][2])
@@ -250,7 +251,7 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
         result, err = None, f"Could not continue subagent '{sid}': {exc}"
     if result is None:
         _release_resume(sid, spec)
-        if record is not None:
+        if record is not None and not auto:
             from agent.subagents.resumable import release
             release(parent_agent, sid, record)
         return tool_error(err)

@@ -480,8 +480,8 @@ def _cancel_after_confirm(parent, sid):
     import agent.subagents.auto_resume as ar
     real = ar.confirm_start
 
-    def confirm_then_stop(path, subagent_id):
-        out = real(path, subagent_id)
+    def confirm_then_stop(path, subagent_id, record):
+        out = real(path, subagent_id, record)
         _stop(parent, sid)
         return out
     return patch.object(ar, "confirm_start", side_effect=confirm_then_stop)

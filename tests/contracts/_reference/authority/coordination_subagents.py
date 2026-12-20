@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import json
 import time
+
+from uuid import uuid4
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Optional
 
@@ -37,7 +39,7 @@ __all__ = ["SubagentRecords"]
 
 S = SubagentState
 _TABLE = "resumable_subagents"
-_RUN_ONLY = ("state", "stop_cause", "auto_claim", "auto_cancel")
+_RUN_ONLY = ("state", "stop_cause", "auto_claim", "auto_cancel", "auto_claim_token")
 _EXPIRABLE = (S.RESUMABLE, S.COMPLETED, S.STOPPED, S.SUPERSEDED)
 _PINNED_LIVE = (S.RESUMABLE, S.SUPERSEDED, S.RUNNING, S.CLAIMED)
 _CANCEL_STATES = (S.SUPERSEDED, S.STOPPED)
@@ -59,12 +61,22 @@ def _record(row: Mapping[str, Any]) -> SubagentRecord:
 
 
 def _unstarted_auto_claim(row: Mapping[str, Any]) -> bool:
-    return row["state"] == S.CLAIMED and row["document"].get("auto_claim") is not None
+    document = row["document"]
+    return (
+        row["state"] == S.CLAIMED
+        and document.get("auto_claim") is not None
+        and bool(document.get("auto_claim_token"))
+    )
 
 
-def _refund(row: dict[str, Any]) -> None:
-    attempts = row["document"].get("auto_attempts")
-    row["document"]["auto_attempts"] = max((1 if attempts is None else int(attempts)) - 1, 0)
+def _refund(row: dict[str, Any], *, owner_pid: int, claim_token: str) -> bool:
+    document = row["document"]
+    if row["owner_pid"] != owner_pid or document.get("auto_claim_token") != claim_token:
+        return False
+    attempts = document.get("auto_attempts")
+    document["auto_attempts"] = max((1 if attempts is None else int(attempts)) - 1, 0)
+    document.pop("auto_claim_token", None)
+    return True
 
 
 class SubagentRecords:
@@ -173,24 +185,36 @@ class SubagentRecords:
             self._apply_limits(limits, at)
         return True
 
-    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord, owner_pid: int, now: Optional[float] = None) -> AutoStart:
+    def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite,
+                               expected: SubagentRecord, owner_pid: int,
+                               claim_token: str, now: Optional[float] = None) -> AutoStart:
         at = time.time() if now is None else now
         _stored(write.document)
         row = self._row(subagent_id)
         state = row["state"] if row is not None else None
-        if row is not None and _unstarted_auto_claim(row) and row["owner_pid"] == owner_pid:
-            reason = self.subagent_parent_superseded(parent_session_id=SessionId(str(row["document"]["auto_claim"])))
+
+        if row is None or row["owner_pid"] != owner_pid:
+            return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved ({state or 'gone'})")
+        if row["document"].get("auto_claim_token") != claim_token:
+            return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the claim is no longer owned")
+
+        if _unstarted_auto_claim(row):
+            reason = self.subagent_parent_superseded(
+                parent_session_id=SessionId(str(row["document"]["auto_claim"]))
+            )
             if not reason:
                 if not self._unchanged(subagent_id, expected):
                     return AutoStart(written=False, cancelled=None)
                 self._upsert(subagent_id, write, at)
                 return AutoStart(written=True, cancelled=None)
             self._note(row, note=reason, state=S.SUPERSEDED, unpin=False, now=at)
-        elif row is not None and state in (S.STOPPED, S.SUPERSEDED):
+        elif state in (S.STOPPED, S.SUPERSEDED):
             reason = row["document"].get("auto_note") or "its parent stopped it"
         else:
             return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved ({state or 'gone'})")
-        _refund(row)
+
+        if not _refund(row, owner_pid=owner_pid, claim_token=claim_token):
+            return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the claim is no longer owned")
         return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: {reason}")
 
     def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue], now: Optional[float] = None) -> bool:
@@ -245,11 +269,24 @@ class SubagentRecords:
         row["document"]["auto_promised"] = False
         return True
 
-    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState, promised: Optional[bool] = None, owner_pid: Optional[int] = None) -> None:
+    def hand_back_subagent(self, *, subagent_id: str, state: SubagentState,
+                           promised: Optional[bool] = None, owner_pid: Optional[int] = None,
+                           claim_token: Optional[str] = None) -> None:
         row = self._row(subagent_id)
-        if row is None or row["state"] != S.CLAIMED or (owner_pid is not None and row["owner_pid"] != owner_pid):
+        if row is None or row["state"] != S.CLAIMED:
             return
-        document, target = row["document"], S(state)
+
+        document = row["document"]
+        automatic = bool(document.get("auto_claim") or document.get("auto_claim_token"))
+        if automatic:
+            if (owner_pid is None or claim_token is None
+                    or row["owner_pid"] != owner_pid
+                    or document.get("auto_claim_token") != claim_token):
+                return
+        elif owner_pid is not None and row["owner_pid"] != owner_pid:
+            return
+
+        target = S(state)
         cancel = document.get("auto_cancel")
         if isinstance(cancel, dict) and cancel.get("state"):
             promised = False
@@ -262,9 +299,8 @@ class SubagentRecords:
             document["auto_promised"] = bool(promised)
         document.pop("auto_claim", None)
         document.pop("auto_cancel", None)
+        document.pop("auto_claim_token", None)
         row["state"] = target.value
-
-    # ── automatic resume ─────────────────────────────────────────────────
 
     def _note(self, row: dict[str, Any], *, note: str, state: Optional[SubagentState], unpin: bool, now: float) -> None:
         document = row["document"]
@@ -295,51 +331,82 @@ class SubagentRecords:
 
     def cancel_manual_subagent_claim(self, *, subagent_id: str, state: Literal[SubagentState.STOPPED, SubagentState.SUPERSEDED], note: str, now: Optional[float] = None) -> bool:
         row = self._row(subagent_id)
-        if row is None or row["state"] != S.CLAIMED or row["document"].get("auto_claim") is not None:
+        if row is None or row["state"] != S.CLAIMED or row["document"].get("auto_claim") is not None or row["document"].get("auto_claim_token") is not None:
             return False
         row["document"]["auto_cancel"] = {"state": S(state).value, "note": note}
         row["updated_at"] = time.time() if now is None else now
         return True
 
-    def claim_auto_resume(self, *, subagent_id: str, expected_attempts: int, parent_session_id: SessionId, owner_pid: int, owner_started_at: Optional[int], now: Optional[float] = None) -> AutoResumeClaim:
+    def claim_auto_resume(self, *, subagent_id: str, expected_attempts: int,
+                          parent_session_id: SessionId, owner_pid: int,
+                          owner_started_at: Optional[int], now: Optional[float] = None) -> AutoResumeClaim:
         at = time.time() if now is None else now
         row = self._row(subagent_id)
         if row is None:
             return AutoResumeClaim(record=None, superseded=None)
         document = row["document"]
         if (row["state"] != S.RESUMABLE or document.get("auto_off") or not document.get("auto_promised")
-                or int(document.get("auto_attempts") or 0) != expected_attempts or expected_attempts >= AUTO_RESUME_MAX_ATTEMPTS):
+                or int(document.get("auto_attempts") or 0) != expected_attempts
+                or expected_attempts >= AUTO_RESUME_MAX_ATTEMPTS):
             return AutoResumeClaim(record=None, superseded=None)
         if reason := self.subagent_parent_superseded(parent_session_id=parent_session_id):
             self._note(row, note=reason, state=S.SUPERSEDED, unpin=False, now=at)
             return AutoResumeClaim(record=None, superseded=reason)
-        row.update(state=S.CLAIMED.value, owner_pid=owner_pid, owner_started_at=owner_started_at, updated_at=at)
-        document.update(auto_attempts=expected_attempts + 1, auto_last_at=at, auto_claim=str(parent_session_id))
+
+        token = str(uuid4())
+        row.update(state=S.CLAIMED.value, owner_pid=owner_pid,
+                   owner_started_at=owner_started_at, updated_at=at)
+        document.update(
+            auto_attempts=expected_attempts + 1,
+            auto_last_at=at,
+            auto_claim=str(parent_session_id),
+            auto_claim_token=token,
+        )
         return AutoResumeClaim(record=_record(row), superseded=None)
 
-    def confirm_auto_start(self, *, subagent_id: str) -> Optional[str]:
+    def confirm_auto_start(self, *, subagent_id: str, owner_pid: int,
+                           claim_token: str) -> Optional[str]:
         row = self._row(subagent_id)
-        if row is None or not _unstarted_auto_claim(row):
+        if (row is None or row["owner_pid"] != owner_pid
+                or row["document"].get("auto_claim_token") != claim_token
+                or not _unstarted_auto_claim(row)):
             return AUTO_RESUME_CANCELLED
-        if reason := self.subagent_parent_superseded(parent_session_id=SessionId(str(row["document"]["auto_claim"]))):
+
+        if reason := self.subagent_parent_superseded(
+            parent_session_id=SessionId(str(row["document"]["auto_claim"]))
+        ):
             self._note(row, note=reason, state=S.SUPERSEDED, unpin=False, now=time.time())
             return f"{AUTO_RESUME_CANCELLED}: {reason}"
         return None
 
-    def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal, attempts: int, note: str, owner_pid: int) -> None:
+    def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal,
+                            attempts: int, note: str, owner_pid: int,
+                            claim_token: str) -> None:
         row = self._row(subagent_id)
-        if row is None:
+        if (row is None or row["owner_pid"] != owner_pid
+                or row["document"].get("auto_claim_token") != claim_token):
             return
+
         document = row["document"]
         if kind == AutoRefusal.CANCELLED:
+            if row["state"] not in (S.STOPPED, S.SUPERSEDED):
+                return
             document["auto_attempts"] = attempts
-        elif kind == AutoRefusal.TRANSIENT:
+            document.pop("auto_claim_token", None)
+            return
+
+        if row["state"] != S.CLAIMED or not document.get("auto_claim"):
+            return
+
+        if kind == AutoRefusal.TRANSIENT:
             document.update(auto_attempts=attempts, auto_note=note)
         else:
             document.update(auto_off=note, auto_note=note)
+
         document.pop("auto_claim", None)
-        if row["state"] == S.CLAIMED and row["owner_pid"] == owner_pid:
-            row["state"] = S.RESUMABLE.value
+        document.pop("auto_cancel", None)
+        document.pop("auto_claim_token", None)
+        row["state"] = S.RESUMABLE.value
 
     def give_up_auto_resume(self, *, subagent_id: str, reason: str, completion: Optional[GaveUpCompletion], now: Optional[float] = None) -> GiveUpOutcome:
         at = time.time() if now is None else now
