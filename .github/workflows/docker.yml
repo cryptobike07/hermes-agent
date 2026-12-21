@@ -90,7 +90,7 @@ jobs:
   # never weakened.
   mode:
     name: Resolve release phase and affected areas
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'NousResearch/hermes-agent' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     outputs:
       phase: ${{ steps.resolve.outputs.phase }}
@@ -111,7 +111,12 @@ jobs:
           esac
 
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
-        if: steps.resolve.outputs.release != 'true'
+        if: steps.resolve.outputs.release != 'true' && github.repository == 'NousResearch/hermes-agent'
+        with:
+          ref: ${{ inputs.commit }}
+
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v4
+        if: steps.resolve.outputs.release != 'true' && github.repository != 'NousResearch/hermes-agent'
         with:
           ref: ${{ inputs.commit }}
 
@@ -176,10 +181,11 @@ jobs:
             runner: blacksmith-16vcpu-ubuntu-2404-arm
             platform: linux/arm64
 
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    runs-on: ${{ github.repository == 'NousResearch/hermes-agent' && matrix.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     steps:
-      - name: Checkout code
+      - name: Checkout code (Blacksmith)
+        if: github.repository == 'NousResearch/hermes-agent'
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           # Stable dispatches from the default branch and names the claim commit.
@@ -188,6 +194,19 @@ jobs:
           # Dev identity is the distance from the highest reachable final
           # release, so the stamp needs both its ancestry and release tags.
           fetch-depth: 0
+
+      - name: Checkout code (GitHub-hosted)
+        if: github.repository != 'NousResearch/hermes-agent'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v4
+        with:
+          ref: ${{ inputs.commit || (needs.mode.outputs.release == 'true' && github.sha || '') }}
+          fetch-depth: 0
+
+      - name: Set up QEMU for ARM64 fork validation
+        if: github.repository != 'NousResearch/hermes-agent' && matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
 
       # The stamp and boundary scripts run on the runner's python3, whose
       # version depends on the runner image. Pin it instead of trusting it.
@@ -227,8 +246,9 @@ jobs:
       # collide with the failed first attempt. A genuine persistent failure
       # still fails the job — only the first attempt has continue-on-error.
       # Refs: docker/setup-buildx-action#510
-      - name: Set up Docker Buildx
+      - name: Set up Docker Buildx (Blacksmith)
         id: buildx
+        if: github.repository == 'NousResearch/hermes-agent'
         continue-on-error: true
         uses: useblacksmith/setup-docker-builder@19215110ab936351210feebdfa5b440b4493e184  # v2
         with:
@@ -238,16 +258,27 @@ jobs:
           # release builds write it and PR builds start from main's layers.
           cache-key: hermes-agent/image-v1-${{ matrix.variant }}-${{ matrix.arch }}
 
-      - name: Set up Docker Buildx (retry)
-        if: steps.buildx.outcome == 'failure'
+      - name: Set up Docker Buildx (Blacksmith retry)
+        if: github.repository == 'NousResearch/hermes-agent' && steps.buildx.outcome == 'failure'
         uses: useblacksmith/setup-docker-builder@19215110ab936351210feebdfa5b440b4493e184  # v2
         with:
           # Same disk as the first attempt (see above).
           cache-key: hermes-agent/image-v1-${{ matrix.variant }}-${{ matrix.arch }}
 
+      - name: Set up Docker Buildx (GitHub-hosted fork)
+        id: fork-buildx
+        if: github.repository != 'NousResearch/hermes-agent'
+        continue-on-error: true
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Set up Docker Buildx (GitHub-hosted fork retry)
+        if: github.repository != 'NousResearch/hermes-agent' && steps.fork-buildx.outcome == 'failure'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       # Build once, load into the local daemon for testing.  Cached
       # per-arch; the push step below reuses every layer from this build.
-      - name: Build image (${{ matrix.variant }}/${{ matrix.arch }})
+      - name: Build image (${{ matrix.variant }}/${{ matrix.arch }}) (Blacksmith)
+        if: github.repository == 'NousResearch/hermes-agent'
         uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850  # v2
         with:
           context: .
@@ -259,6 +290,20 @@ jobs:
             HERMES_BOT_DESKTOP=${{ matrix.variant == 'desktop' && '1' || '0' }}
           # Slim owns the scope; desktop adds the gated apt layer, so it reads
           # and writes nothing — a mode=max scope could exceed the cache cap.
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: ${{ (github.event_name != 'pull_request' && matrix.variant == 'slim') && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
+
+      - name: Build image (${{ matrix.variant }}/${{ matrix.arch }}) (GitHub-hosted fork)
+        if: github.repository != 'NousResearch/hermes-agent'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          platforms: ${{ matrix.platform }}
+          tags: ${{ env.IMAGE_NAME }}:test
+          build-args: |
+            HERMES_BOT_DESKTOP=${{ matrix.variant == 'desktop' && '1' || '0' }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: ${{ (github.event_name != 'pull_request' && matrix.variant == 'slim') && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
 
