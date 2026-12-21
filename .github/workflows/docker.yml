@@ -17,6 +17,13 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty uses the dispatch commit.
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       commit:
@@ -146,7 +153,7 @@ jobs:
     needs: [mode]
     if: >-
       !cancelled() && needs.mode.result == 'success' &&
-      ((needs.mode.outputs.release != 'true' && github.repository == 'NousResearch/hermes-agent' && needs.mode.outputs.build == 'true') || needs.mode.outputs.phase == 'test')
+      ((needs.mode.outputs.release != 'true' && github.repository == 'NousResearch/hermes-agent' && needs.mode.outputs.build == 'true') || needs.mode.outputs.phase == 'test' || (github.event_name == 'workflow_dispatch' && github.repository != 'NousResearch/hermes-agent'))
     strategy:
       fail-fast: false
       matrix:
