@@ -174,14 +174,15 @@ jobs:
         include:
           - arch: amd64
             runner: blacksmith-16vcpu-ubuntu-2404
+            fork_runner: ubuntu-24.04
             platform: linux/amd64
-          # arm64 builds on the native arm64 larger runner. A build of
-          # linux/arm64 on an x64 host uses emulation.
+          # Use native ARM64 runners for both the official builder and public forks.
           - arch: arm64
             runner: blacksmith-16vcpu-ubuntu-2404-arm
+            fork_runner: ubuntu-24.04-arm
             platform: linux/arm64
 
-    runs-on: ${{ github.repository == 'NousResearch/hermes-agent' && matrix.runner || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'NousResearch/hermes-agent' && matrix.runner || matrix.fork_runner }}
     timeout-minutes: 60
     steps:
       - name: Checkout code (Blacksmith)
@@ -201,12 +202,6 @@ jobs:
         with:
           ref: ${{ inputs.commit || (needs.mode.outputs.release == 'true' && github.sha || '') }}
           fetch-depth: 0
-
-      - name: Set up QEMU for ARM64 fork validation
-        if: github.repository != 'NousResearch/hermes-agent' && matrix.arch == 'arm64'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
 
       # The stamp and boundary scripts run on the runner's python3, whose
       # version depends on the runner image. Pin it instead of trusting it.
